@@ -28,6 +28,7 @@ RUN npm run build
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
 ENV PORT=20128
+ENV DATA_DIR=/app/data
 
 EXPOSE 20128
 
