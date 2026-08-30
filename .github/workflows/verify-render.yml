@@ -17,13 +17,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Wait for the patched relay endpoint
+      - name: Wait for the patched deployment
         shell: bash
         run: |
           set -euo pipefail
 
+          origin="https://ninerouter-render-xvkc.onrender.com"
+          expected_build="hosted-codex-oauth-model-probe-auth-v2"
           endpoint="https://ninerouter-render-xvkc.onrender.com/api/oauth/codex/relay-callback"
           for attempt in {1..60}; do
+            build="$(curl -fsS --max-time 20 "$origin/render-build-id.txt" || true)"
+            if [[ "$build" != "$expected_build" ]]; then
+              echo "Attempt ${attempt}: patched build is not live yet."
+              sleep 20
+              continue
+            fi
+
             result="$(curl -sS --max-time 20 -w $'\n%{http_code}' \
               -X POST \
               -H 'content-type: application/json' \
@@ -33,7 +42,7 @@ jobs:
             body="${result%$'\n'*}"
 
             if [[ "$status" == "404" && "$body" == *'"code":"relay_session_not_found"'* ]]; then
-              echo "Patched Codex OAuth relay endpoint is live."
+              echo "Patched Codex OAuth relay and model-probe-auth build are live."
               exit 0
             fi
 

@@ -1,7 +1,7 @@
-From 502826e4b7c321058e11db5bb0b997df73277432 Mon Sep 17 00:00:00 2001
+From 29519a3c3d8c2e62781936b8baace37d97e2a1ce Mon Sep 17 00:00:00 2001
 From: Min Thant Htoo <minthanthtoo.cs@gmail.com>
-Date: Sun, 30 Aug 2026 13:40:34 +0630
-Subject: [PATCH] feat(oauth): relay hosted Codex callback
+Date: Sun, 30 Aug 2026 14:43:52 +0630
+Subject: [PATCH] fix(oauth): authorize hosted Codex model probes
 
 ---
  cli/cli.js                                    |  13 ++
@@ -11,20 +11,28 @@ Subject: [PATCH] feat(oauth): relay hosted Codex callback
  src/lib/oauth/codexRelay.js                   | 174 +++++++++++++++
  src/shared/components/OAuthModal.js           |  90 ++++++--
  src/shared/utils/oauthRedirect.js             |  18 ++
+ src/sse/handlers/chat.js                      |  16 +-
+ src/sse/handlers/embeddings.js                |  16 +-
+ src/sse/handlers/imageGeneration.js           |   8 +-
+ src/sse/handlers/stt.js                       |   8 +-
+ src/sse/services/auth.js                      |  27 +++
  tests/unit/codex-relay-session.test.js        |  87 ++++++++
  tests/unit/dashboard-guard.test.js            |   8 +
+ tests/unit/internal-cli-token-auth.test.js    |  65 ++++++
+ tests/unit/model-test-routing.test.js         |  24 +++
  tests/unit/oauth-redirect.test.js             |  38 ++++
  tests/unit/oauth-relay-command.test.js        |  53 +++++
- 11 files changed, 718 insertions(+), 21 deletions(-)
+ 18 files changed, 851 insertions(+), 52 deletions(-)
  create mode 100644 cli/src/cli/commands/oauthRelay.js
  create mode 100644 src/lib/oauth/codexRelay.js
  create mode 100644 src/shared/utils/oauthRedirect.js
  create mode 100644 tests/unit/codex-relay-session.test.js
+ create mode 100644 tests/unit/internal-cli-token-auth.test.js
  create mode 100644 tests/unit/oauth-redirect.test.js
  create mode 100644 tests/unit/oauth-relay-command.test.js
 
 diff --git a/cli/cli.js b/cli/cli.js
-index 703039dd..7eaa4e3c 100755
+index 703039d..7eaa4e3 100755
 --- a/cli/cli.js
 +++ b/cli/cli.js
 @@ -80,6 +80,17 @@ if (args[0] === "xai" && args[1] === "video") {
@@ -56,7 +64,7 @@ index 703039dd..7eaa4e3c 100755
                        (see: ${APP_NAME} xai video --help)
 diff --git a/cli/src/cli/commands/oauthRelay.js b/cli/src/cli/commands/oauthRelay.js
 new file mode 100644
-index 00000000..637ff575
+index 0000000..637ff57
 --- /dev/null
 +++ b/cli/src/cli/commands/oauthRelay.js
 @@ -0,0 +1,201 @@
@@ -262,7 +270,7 @@ index 00000000..637ff575
 +  validateStartRequest,
 +};
 diff --git a/src/app/api/oauth/[provider]/[action]/route.js b/src/app/api/oauth/[provider]/[action]/route.js
-index 824cad8b..c3411b48 100644
+index 824cad8..c3411b4 100644
 --- a/src/app/api/oauth/[provider]/[action]/route.js
 +++ b/src/app/api/oauth/[provider]/[action]/route.js
 @@ -36,6 +36,13 @@ import {
@@ -371,7 +379,7 @@ index 824cad8b..c3411b48 100644
    }
  }
 diff --git a/src/dashboardGuard.js b/src/dashboardGuard.js
-index b5c57139..30da3ba0 100644
+index b5c5713..30da3ba 100644
 --- a/src/dashboardGuard.js
 +++ b/src/dashboardGuard.js
 @@ -28,6 +28,7 @@ const PUBLIC_API_PATHS = [
@@ -384,7 +392,7 @@ index b5c57139..30da3ba0 100644
  ];
 diff --git a/src/lib/oauth/codexRelay.js b/src/lib/oauth/codexRelay.js
 new file mode 100644
-index 00000000..a02f5102
+index 0000000..a02f510
 --- /dev/null
 +++ b/src/lib/oauth/codexRelay.js
 @@ -0,0 +1,174 @@
@@ -563,7 +571,7 @@ index 00000000..a02f5102
 +  },
 +};
 diff --git a/src/shared/components/OAuthModal.js b/src/shared/components/OAuthModal.js
-index c7ae2976..b0ac0dbf 100644
+index c7ae297..b0ac0db 100644
 --- a/src/shared/components/OAuthModal.js
 +++ b/src/shared/components/OAuthModal.js
 @@ -5,6 +5,10 @@ import PropTypes from "prop-types";
@@ -724,7 +732,7 @@ index c7ae2976..b0ac0dbf 100644
                <div className="flex-1 h-px bg-border" />
 diff --git a/src/shared/utils/oauthRedirect.js b/src/shared/utils/oauthRedirect.js
 new file mode 100644
-index 00000000..efdf6214
+index 0000000..efdf621
 --- /dev/null
 +++ b/src/shared/utils/oauthRedirect.js
 @@ -0,0 +1,18 @@
@@ -746,9 +754,170 @@ index 00000000..efdf6214
 +  relayUrl.searchParams.set("auth_url", authUrl);
 +  return relayUrl.toString();
 +}
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 88353c5..fae9ba8 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -5,7 +5,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getModelInfo, getComboModels } from "../services/model.js";
+@@ -62,16 +62,10 @@ export async function handleChat(request, clientRawRequest = null) {
+ 
+   // Enforce API key if enabled in settings
+   const settings = await getSettings();
+-  if (settings.requireApiKey) {
+-    if (!apiKey) {
+-      log.warn("AUTH", "Missing API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    }
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) {
+-      log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+-    }
++  if (settings.requireApiKey && !(await isApiRequestAuthorized(request))) {
++    const message = apiKey ? "Invalid API key" : "Missing API key";
++    log.warn("AUTH", `${message} (requireApiKey=true)`);
++    return errorResponse(HTTP_STATUS.UNAUTHORIZED, message);
+   }
+ 
+   if (!modelStr) {
+diff --git a/src/sse/handlers/embeddings.js b/src/sse/handlers/embeddings.js
+index 45e4d17..1b55f0f 100644
+--- a/src/sse/handlers/embeddings.js
++++ b/src/sse/handlers/embeddings.js
+@@ -3,7 +3,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getModelInfo } from "../services/model.js";
+@@ -53,16 +53,10 @@ export async function handleEmbeddings(request) {
+ 
+   // Enforce API key if enabled in settings
+   const settings = await getSettings();
+-  if (settings.requireApiKey) {
+-    if (!apiKey) {
+-      log.warn("AUTH", "Missing API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    }
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) {
+-      log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
+-    }
++  if (settings.requireApiKey && !(await isApiRequestAuthorized(request))) {
++    const message = apiKey ? "Invalid API key" : "Missing API key";
++    log.warn("AUTH", `${message} (requireApiKey=true)`);
++    return errorResponse(HTTP_STATUS.UNAUTHORIZED, message);
+   }
+ 
+   if (!modelStr) {
+diff --git a/src/sse/handlers/imageGeneration.js b/src/sse/handlers/imageGeneration.js
+index 78e738d..03bad74 100644
+--- a/src/sse/handlers/imageGeneration.js
++++ b/src/sse/handlers/imageGeneration.js
+@@ -3,7 +3,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getModelInfo, getComboModels } from "../services/model.js";
+@@ -37,10 +37,8 @@ export async function handleImageGeneration(request) {
+ 
+   const apiKey = extractApiKey(request);
+   const settings = await getSettings();
+-  if (settings.requireApiKey) {
+-    if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++  if (settings.requireApiKey && !(await isApiRequestAuthorized(request))) {
++    return errorResponse(HTTP_STATUS.UNAUTHORIZED, apiKey ? "Invalid API key" : "Missing API key");
+   }
+ 
+   if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+diff --git a/src/sse/handlers/stt.js b/src/sse/handlers/stt.js
+index 1840965..7b431d9 100644
+--- a/src/sse/handlers/stt.js
++++ b/src/sse/handlers/stt.js
+@@ -1,5 +1,5 @@
+ import {
+-  extractApiKey, isValidApiKey,
++  extractApiKey, isApiRequestAuthorized,
+   getProviderCredentials, markAccountUnavailable,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+@@ -31,9 +31,9 @@ export async function handleStt(request) {
+   const settings = await getSettings();
+   if (settings.requireApiKey) {
+     const apiKey = extractApiKey(request);
+-    if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++    if (!(await isApiRequestAuthorized(request))) {
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, apiKey ? "Invalid API key" : "Missing API key");
++    }
+   }
+ 
+   if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index feaaa2a..dce00f3 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -3,11 +3,38 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
+ import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
+ import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
++import { getConsistentMachineId } from "@/shared/utils/machineId";
+ import * as log from "../utils/logger.js";
+ 
+ // Mutex to prevent race conditions during account selection
+ let selectionMutex = Promise.resolve();
+ 
++const CLI_TOKEN_HEADER = "x-9r-cli-token";
++const CLI_TOKEN_SALT = "9r-cli-auth";
++let cachedCliToken = null;
++
++async function getCliToken() {
++  if (!cachedCliToken) cachedCliToken = await getConsistentMachineId(CLI_TOKEN_SALT);
++  return cachedCliToken;
++}
++
++/**
++ * Accept the same secret CLI token already enforced by dashboardGuard.
++ * Internal model probes use this header so hosted installs can test provider
++ * credentials before the user creates a gateway API key.
++ */
++export async function hasValidCliToken(request) {
++  const token = request.headers.get(CLI_TOKEN_HEADER);
++  if (!token) return false;
++  return token === await getCliToken();
++}
++
++export async function isApiRequestAuthorized(request) {
++  const apiKey = extractApiKey(request);
++  if (apiKey) return await isValidApiKey(apiKey);
++  return await hasValidCliToken(request);
++}
++
+ const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
+ 
+ function githubMonthlyResetMs(status, errorText, provider) {
 diff --git a/tests/unit/codex-relay-session.test.js b/tests/unit/codex-relay-session.test.js
 new file mode 100644
-index 00000000..edbc479d
+index 0000000..edbc479
 --- /dev/null
 +++ b/tests/unit/codex-relay-session.test.js
 @@ -0,0 +1,87 @@
@@ -840,7 +1009,7 @@ index 00000000..edbc479d
 +  });
 +});
 diff --git a/tests/unit/dashboard-guard.test.js b/tests/unit/dashboard-guard.test.js
-index 7022436e..eaacebfc 100644
+index 7022436..eaacebf 100644
 --- a/tests/unit/dashboard-guard.test.js
 +++ b/tests/unit/dashboard-guard.test.js
 @@ -311,6 +311,14 @@ describe("dashboard guard hosted mode", () => {
@@ -858,9 +1027,115 @@ index 7022436e..eaacebfc 100644
  });
  
  describe("dashboard guard helpers", () => {
+diff --git a/tests/unit/internal-cli-token-auth.test.js b/tests/unit/internal-cli-token-auth.test.js
+new file mode 100644
+index 0000000..71668a7
+--- /dev/null
++++ b/tests/unit/internal-cli-token-auth.test.js
+@@ -0,0 +1,65 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  getConsistentMachineId: vi.fn(),
++  validateApiKey: vi.fn(),
++}));
++
++vi.mock("@/lib/localDb", () => ({
++  getProviderConnections: vi.fn(),
++  validateApiKey: mocks.validateApiKey,
++  updateProviderConnection: vi.fn(),
++  getSettings: vi.fn(),
++  getProxyPools: vi.fn(),
++}));
++
++vi.mock("@/shared/utils/machineId", () => ({
++  getConsistentMachineId: mocks.getConsistentMachineId,
++}));
++
++describe("internal CLI token API authentication", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mocks.getConsistentMachineId.mockResolvedValue("internal-cli-token");
++    mocks.validateApiKey.mockResolvedValue(false);
++  });
++
++  it("accepts the server-generated token used by hosted model probes", async () => {
++    const { hasValidCliToken } = await import("../../src/sse/services/auth.js");
++    const request = new Request("http://127.0.0.1/api/v1/chat/completions", {
++      headers: { "x-9r-cli-token": "internal-cli-token" },
++    });
++
++    await expect(hasValidCliToken(request)).resolves.toBe(true);
++    expect(mocks.getConsistentMachineId).toHaveBeenCalledWith("9r-cli-auth");
++  });
++
++  it("rejects missing or incorrect internal tokens", async () => {
++    const { hasValidCliToken } = await import("../../src/sse/services/auth.js");
++
++    await expect(hasValidCliToken(new Request("http://127.0.0.1"))).resolves.toBe(false);
++    await expect(hasValidCliToken(new Request("http://127.0.0.1", {
++      headers: { "x-9r-cli-token": "wrong" },
++    }))).resolves.toBe(false);
++  });
++
++  it("authorizes internal probes without accepting external keyless requests", async () => {
++    const { isApiRequestAuthorized } = await import("../../src/sse/services/auth.js");
++
++    await expect(isApiRequestAuthorized(new Request("http://127.0.0.1", {
++      headers: { "x-9r-cli-token": "internal-cli-token" },
++    }))).resolves.toBe(true);
++    await expect(isApiRequestAuthorized(new Request("https://router.example"))).resolves.toBe(false);
++  });
++
++  it("still validates supplied gateway API keys", async () => {
++    const { isApiRequestAuthorized } = await import("../../src/sse/services/auth.js");
++    mocks.validateApiKey.mockResolvedValueOnce(true);
++
++    const request = new Request("https://router.example", {
++      headers: { authorization: "Bearer sk-router" },
++    });
++    await expect(isApiRequestAuthorized(request)).resolves.toBe(true);
++    expect(mocks.validateApiKey).toHaveBeenCalledWith("sk-router");
++  });
++});
+diff --git a/tests/unit/model-test-routing.test.js b/tests/unit/model-test-routing.test.js
+index 3eaa572..aaab462 100644
+--- a/tests/unit/model-test-routing.test.js
++++ b/tests/unit/model-test-routing.test.js
+@@ -72,6 +72,30 @@ describe("model test route kind routing", () => {
+     );
+   });
+ 
++  it("uses the internal CLI token when no gateway API key exists", async () => {
++    mocks.getApiKeys.mockResolvedValue([]);
++    global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
++      choices: [{ message: { role: "assistant", content: "ok" } }],
++    }), {
++      status: 200,
++      headers: { "Content-Type": "application/json" },
++    }));
++
++    const { POST } = await import("../../src/app/api/models/test/route.js");
++    const req = new Request("http://localhost/api/models/test", {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ model: "cx/gpt-5.3-codex", kind: "llm" }),
++    });
++
++    const res = await POST(req);
++    expect((await res.json()).ok).toBe(true);
++
++    const [, options] = global.fetch.mock.calls[0];
++    expect(options.headers.Authorization).toBeUndefined();
++    expect(options.headers["x-9r-cli-token"]).toBe("cli-token");
++  });
++
+   it("routes embedding model tests to /api/v1/embeddings", async () => {
+     global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+       data: [{ embedding: [0.1, 0.2] }],
 diff --git a/tests/unit/oauth-redirect.test.js b/tests/unit/oauth-redirect.test.js
 new file mode 100644
-index 00000000..d55309c5
+index 0000000..d55309c
 --- /dev/null
 +++ b/tests/unit/oauth-redirect.test.js
 @@ -0,0 +1,38 @@
@@ -904,7 +1179,7 @@ index 00000000..d55309c5
 +});
 diff --git a/tests/unit/oauth-relay-command.test.js b/tests/unit/oauth-relay-command.test.js
 new file mode 100644
-index 00000000..64d41a80
+index 0000000..64d41a8
 --- /dev/null
 +++ b/tests/unit/oauth-relay-command.test.js
 @@ -0,0 +1,53 @@

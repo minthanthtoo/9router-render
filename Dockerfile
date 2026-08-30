@@ -16,6 +16,8 @@ RUN git apply --check /tmp/codex-oauth.patch && \
     git apply /tmp/codex-oauth.patch && \
     git diff --check
 
+COPY render-build-id.txt /app/public/render-build-id.txt
+
 RUN git log -1 --oneline
 
 RUN npm install
