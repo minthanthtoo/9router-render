@@ -1,0 +1,45 @@
+name: Verify Render Codex OAuth
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-render-codex-oauth
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Wait for the patched relay endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          endpoint="https://ninerouter-render-xvkc.onrender.com/api/oauth/codex/relay-callback"
+          for attempt in {1..60}; do
+            result="$(curl -sS --max-time 20 -w $'\n%{http_code}' \
+              -X POST \
+              -H 'content-type: application/json' \
+              --data '{"state":"codex-render-smoke","relayToken":"invalid"}' \
+              "$endpoint" || true)"
+            status="${result##*$'\n'}"
+            body="${result%$'\n'*}"
+
+            if [[ "$status" == "404" && "$body" == *'"code":"relay_session_not_found"'* ]]; then
+              echo "Patched Codex OAuth relay endpoint is live."
+              exit 0
+            fi
+
+            echo "Attempt ${attempt}: endpoint not ready (HTTP ${status:-none})."
+            sleep 20
+          done
+
+          echo "Timed out waiting for the patched Codex OAuth relay endpoint."
+          exit 1
