@@ -1,5 +1,29 @@
 # Local-to-Render provider migration
 
+## Selective transfer UI
+
+This deployment also applies `0002-selective-provider-combo-transfer.patch` to
+the pinned upstream source. In **Settings → Data & Transfer** it adds:
+
+- **Full backup:** existing whole-database download and destructive restore,
+  with clearer restore warnings.
+- **Selective transfer:** export chosen provider accounts and combos, then
+  preview and add/update them on another 9Router without deleting unrelated
+  destination data.
+
+Selective exports automatically include custom provider nodes, model aliases,
+custom models, and per-combo strategies referenced by the selected records.
+Provider credential replacement preserves destination enabled state, priority,
+proxy bindings, and runtime health fields. Combo conflicts can be kept,
+replaced, merged, or imported under a new name.
+
+The selective JSON contains plaintext credentials when provider accounts are
+selected. Store it as a secret. For a credential-free routing pack, export only
+combos. The import preview and result never return credential values.
+
+The patch also adds the previously omitted `disabledModels` collection to the
+native full backup/restore round trip.
+
 This repository includes a provider-only migration path for moving 9Router credentials from a local SQLite database to Render without replacing remote settings, API gateway keys, combos, aliases, usage history, or the dashboard password. It supports both free ephemeral services and paid services with a persistent disk.
 
 ## Safety properties

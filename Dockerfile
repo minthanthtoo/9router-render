@@ -10,9 +10,10 @@ RUN git clone --branch v0.5.59 --depth 1 https://github.com/decolua/9router.git 
     test "$(git rev-parse HEAD)" = "90b52e06ffd666b7929554211474d01588f6b1f8"
 
 COPY 0001-fix-hosted-Codex-OAuth-and-model-probes.patch /tmp/codex-oauth.patch
-RUN git apply --check /tmp/codex-oauth.patch && \
-    git apply /tmp/codex-oauth.patch && \
-    git diff --check && \
+COPY 0002-selective-provider-combo-transfer.patch /tmp/selective-transfer.patch
+RUN git apply --3way /tmp/codex-oauth.patch && \
+    git apply --3way /tmp/selective-transfer.patch && \
+    git diff --check && git diff --cached --check && \
     ! git grep -n -E "relay_token|oauth relay|Automatic hosted Codex callback" -- src
 
 COPY render-build-id.txt /app/public/render-build-id.txt
