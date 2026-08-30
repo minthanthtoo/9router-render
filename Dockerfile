@@ -16,6 +16,9 @@ RUN git apply --check /tmp/codex-oauth.patch && \
     ! git grep -n -E "relay_token|oauth relay|Automatic hosted Codex callback" -- src
 
 COPY render-build-id.txt /app/public/render-build-id.txt
+COPY tools/provider-migration.mjs /app/tools/provider-migration.mjs
+COPY tools/provider-migration-entrypoint.sh /app/tools/provider-migration-entrypoint.sh
+RUN chmod 755 /app/tools/provider-migration.mjs /app/tools/provider-migration-entrypoint.sh
 
 RUN git log -1 --oneline
 
@@ -28,4 +31,4 @@ ENV PORT=20128
 
 EXPOSE 20128
 
-CMD ["node", ".next/standalone/server.js"]
+CMD ["/app/tools/provider-migration-entrypoint.sh"]

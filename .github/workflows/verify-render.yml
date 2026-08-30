@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
 
           origin="https://ninerouter-render-xvkc.onrender.com"
-          expected_build="upstream-v0.5.59-hosted-codex-manual-v3"
+          expected_build="upstream-v0.5.59-provider-migration-v1"
           for attempt in {1..60}; do
             build="$(curl -fsS --max-time 20 "$origin/render-build-id.txt" || true)"
             if [[ "$build" != "$expected_build" ]]; then
@@ -39,7 +39,7 @@ jobs:
 
             if [[ "$health_status" == "200" && "$health_body" == *'"ok":true'* \
               && "$models_status" == "401" && "$models_body" == *'API key required'* ]]; then
-              echo "Minimal v0.5.59 Codex OAuth build is healthy and remote API protection is active."
+              echo "Provider-migration v0.5.59 build is healthy and remote API protection is active."
               exit 0
             fi
 
@@ -47,5 +47,5 @@ jobs:
             sleep 20
           done
 
-          echo "Timed out waiting for the minimal v0.5.59 deployment."
+          echo "Timed out waiting for the provider-migration v0.5.59 deployment."
           exit 1

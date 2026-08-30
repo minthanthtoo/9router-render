@@ -1,1 +1,1 @@
-upstream-v0.5.59-hosted-codex-manual-v3
+upstream-v0.5.59-provider-migration-v1
