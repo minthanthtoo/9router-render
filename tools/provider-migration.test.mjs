@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { decryptBundle, exportProviders, importProviders, inspectDatabase, readPassphrase } from "./provider-migration.mjs";
+import { bootstrapDatabase, decryptBundle, exportProviders, importProviders, inspectDatabase, readPassphrase } from "./provider-migration.mjs";
 
 const PASSPHRASE = "correct horse battery staple migration";
 
@@ -99,6 +99,35 @@ test("database readiness validates the 9Router schema without credentials", () =
   assert.deepEqual(inspectDatabase(fx.sourcePath), {
     status: "ready", appVersion: "0.5.59", schemaVersion: 1,
   });
+});
+
+test("database bootstrap creates the exact provider schema for a fresh instance", () => {
+  const dir = mkdtempSync(join(tmpdir(), "9router-provider-bootstrap-"));
+  const dbPath = join(dir, "db", "data.sqlite");
+  assert.deepEqual(bootstrapDatabase(dbPath, { appVersion: "0.5.59", schemaVersion: 1 }), {
+    status: "bootstrapped", appVersion: "0.5.59", schemaVersion: 1,
+  });
+  assert.equal(inspectDatabase(dbPath).status, "ready");
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM providerConnections").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM providerNodes").get().n, 0);
+  db.close();
+});
+
+test("fresh-instance bootstrap accepts a complete provider import", async () => {
+  const fx = fixture();
+  const freshPath = join(fx.dir, "fresh", "data.sqlite");
+  bootstrapDatabase(freshPath, { appVersion: "0.5.59", schemaVersion: 1 });
+  exportProviders({ dbPath: fx.sourcePath, outPath: fx.bundlePath, passphrase: PASSPHRASE });
+  const result = await importProviders({
+    dbPath: freshPath, bundlePath: fx.bundlePath, passphrase: PASSPHRASE, offlineConfirmed: true,
+  });
+  assert.equal(result.changes.inserted, 2);
+  assert.equal(result.changes.providerNodesUpserted, 1);
+  const db = new DatabaseSync(freshPath, { readOnly: true });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM providerConnections").get().n, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM providerNodes").get().n, 1);
+  db.close();
 });
 
 test("wrong passphrase cannot decrypt bundle", () => {

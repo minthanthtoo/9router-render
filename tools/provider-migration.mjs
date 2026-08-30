@@ -106,6 +106,51 @@ export function inspectDatabase(dbPath) {
   }
 }
 
+export function bootstrapDatabase(dbPath, { appVersion, schemaVersion }) {
+  const numericSchemaVersion = Number(schemaVersion);
+  if (!appVersion || !Number.isInteger(numericSchemaVersion) || numericSchemaVersion < 1) {
+    fail("Database bootstrap requires --app-version and a positive integer --schema-version");
+  }
+  const destination = resolve(dbPath);
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(destination, { allowExtension: false, timeout: 5000 });
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS providerConnections (
+        id TEXT PRIMARY KEY, provider TEXT NOT NULL, authType TEXT NOT NULL,
+        name TEXT, email TEXT, priority INTEGER, isActive INTEGER DEFAULT 1,
+        data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pc_provider ON providerConnections(provider);
+      CREATE INDEX IF NOT EXISTS idx_pc_provider_active ON providerConnections(provider, isActive);
+      CREATE INDEX IF NOT EXISTS idx_pc_priority ON providerConnections(provider, priority);
+      CREATE TABLE IF NOT EXISTS providerNodes (
+        id TEXT PRIMARY KEY, type TEXT, name TEXT, data TEXT NOT NULL,
+        createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pn_type ON providerNodes(type);
+    `);
+    const putMeta = db.prepare("INSERT INTO _meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING");
+    putMeta.run("appVersion", String(appVersion));
+    putMeta.run("schemaVersion", String(numericSchemaVersion));
+    db.exec("COMMIT");
+    assertDatabase(db);
+    return {
+      status: "bootstrapped",
+      appVersion: metadata(db).appVersion || null,
+      schemaVersion: Number(metadata(db).schemaVersion || 0),
+    };
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch { /* transaction may not be open */ }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
 function cleanConnection(row, keepProxyBindings) {
   const data = parseJson(row.data, {});
   for (const field of TRANSIENT_FIELDS) delete data[field];
@@ -433,6 +478,7 @@ function parseArgs(argv) {
 function usage() {
   return `Usage:
   provider-migration.mjs ready --db PATH
+  provider-migration.mjs bootstrap --db PATH --app-version VERSION --schema-version VERSION
   provider-migration.mjs export --db PATH --out PATH --passphrase-file PATH [--keep-proxy-bindings] [--force]
   provider-migration.mjs inspect --bundle PATH --passphrase-file PATH
   provider-migration.mjs import --db PATH --bundle PATH --passphrase-file PATH --offline-confirmed [--conflict merge|skip|replace] [--backup-dir PATH] [--state-dir PATH]
@@ -449,6 +495,11 @@ async function main() {
   let result;
   if (command === "ready") {
     result = inspectDatabase(options.db);
+  } else if (command === "bootstrap") {
+    result = bootstrapDatabase(options.db, {
+      appVersion: options.appVersion,
+      schemaVersion: options.schemaVersion,
+    });
   } else if (command === "export") {
     const passphrase = readPassphrase(options.passphraseFile);
     result = exportProviders({

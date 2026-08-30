@@ -8,7 +8,7 @@ This repository includes a provider-only migration path for moving 9Router crede
 - Passphrases are read from a `0600` file, not command-line arguments.
 - Local proxy-pool and per-connection proxy bindings are removed by default.
 - Import requires an explicit offline confirmation and runs before the 9Router server starts.
-- A fresh ephemeral instance initializes the native 9Router schema on a loopback-only bootstrap server, stops it, then imports while the database is offline.
+- A fresh ephemeral instance creates the exact pinned v0.5.59 provider tables, imports while offline, then lets 9Router perform its normal additive schema sync at startup.
 - The target database receives a SQLite backup before any write.
 - Import is transactional, verifies credentials after writing, and rolls back on failure.
 - A digest marker makes a successfully imported bundle idempotent within each service instance.

@@ -5,13 +5,8 @@ data_dir="${DATA_DIR:-/app/data}"
 bundle="${PROVIDER_MIGRATION_BUNDLE:-}"
 passphrase_file="${PROVIDER_MIGRATION_PASSPHRASE_FILE:-}"
 temporary_passphrase=""
-bootstrap_pid=""
 
 cleanup() {
-  if [[ -n "$bootstrap_pid" ]] && kill -0 "$bootstrap_pid" 2>/dev/null; then
-    kill -TERM "$bootstrap_pid" 2>/dev/null || true
-    wait "$bootstrap_pid" 2>/dev/null || true
-  fi
   if [[ -n "$temporary_passphrase" && -f "$temporary_passphrase" ]]; then
     rm -f -- "$temporary_passphrase"
   fi
@@ -40,35 +35,11 @@ if [[ -n "$bundle" ]]; then
   chmod 700 "$data_dir/db/backups" "$data_dir/migrations/state"
 
   if ! node /app/tools/provider-migration.mjs ready --db "$data_dir/db/data.sqlite" >/dev/null 2>&1; then
-    echo "provider-migration: bootstrapping a fresh 9Router database"
-    bootstrap_port="${PROVIDER_MIGRATION_BOOTSTRAP_PORT:-20129}"
-    HOSTNAME=127.0.0.1 PORT="$bootstrap_port" \
-      node .next/standalone/server.js >/tmp/9router-provider-bootstrap.log 2>&1 &
-    bootstrap_pid="$!"
-    database_ready=""
-    for _ in $(seq 1 120); do
-      if ! kill -0 "$bootstrap_pid" 2>/dev/null; then
-        wait "$bootstrap_pid" || true
-        echo "provider-migration: database bootstrap server exited unexpectedly" >&2
-        tail -n 50 /tmp/9router-provider-bootstrap.log >&2 || true
-        exit 1
-      fi
-      node -e "fetch('http://127.0.0.1:${bootstrap_port}/api/init').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))" \
-        >/dev/null 2>&1 || true
-      if node /app/tools/provider-migration.mjs ready --db "$data_dir/db/data.sqlite" >/dev/null 2>&1; then
-        database_ready=1
-        break
-      fi
-      sleep 0.5
-    done
-    kill -TERM "$bootstrap_pid" 2>/dev/null || true
-    wait "$bootstrap_pid" 2>/dev/null || true
-    bootstrap_pid=""
-    if [[ -z "$database_ready" ]]; then
-      echo "provider-migration: timed out bootstrapping the database" >&2
-      tail -n 50 /tmp/9router-provider-bootstrap.log >&2 || true
-      exit 1
-    fi
+    echo "provider-migration: creating the pinned v0.5.59 provider schema"
+    node /app/tools/provider-migration.mjs bootstrap \
+      --db "$data_dir/db/data.sqlite" \
+      --app-version "${PROVIDER_MIGRATION_APP_VERSION:-0.5.59}" \
+      --schema-version "${PROVIDER_MIGRATION_SCHEMA_VERSION:-1}"
   fi
 
   node /app/tools/provider-migration.mjs import \
