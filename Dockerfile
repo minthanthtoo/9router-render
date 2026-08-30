@@ -8,7 +8,7 @@ RUN apt-get update && \
 
 RUN git clone https://github.com/decolua/9router.git .
 
-# checkout the hosted OAuth implementation
+# Checkout hosted OAuth implementation
 RUN git fetch origin pull/3126/head:hosted-oauth && \
     git checkout hosted-oauth
 
@@ -21,4 +21,4 @@ ENV PORT=20128
 
 EXPOSE 20128
 
-CMD ["npm", "run", "start"]
+CMD ["node", ".next/standalone/server.js"]
