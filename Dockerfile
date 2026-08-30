@@ -1,0 +1,6 @@
+FROM decolua/9router:latest
+
+ENV HOSTNAME=0.0.0.0
+ENV PORT=20128
+
+EXPOSE 20128
