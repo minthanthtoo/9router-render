@@ -1,0 +1,491 @@
+From b079b6e54f30fa229030e77758b1a8e38b2191eb Mon Sep 17 00:00:00 2001
+From: Min Thant Htoo <minthanthtoo.cs@gmail.com>
+Date: Sun, 30 Aug 2026 15:38:17 +0630
+Subject: [PATCH] fix hosted Codex OAuth and model probes
+
+---
+ src/shared/components/OAuthModal.js        | 75 +++++++++++-----------
+ src/shared/utils/oauthBrowserFlow.js       | 14 ++++
+ src/sse/handlers/chat.js                   | 14 ++--
+ src/sse/handlers/embeddings.js             | 14 ++--
+ src/sse/handlers/imageGeneration.js        |  8 +--
+ src/sse/handlers/stt.js                    |  8 +--
+ src/sse/services/auth.js                   | 17 +++++
+ tests/unit/internal-cli-token-auth.test.js | 65 +++++++++++++++++++
+ tests/unit/model-test-routing.test.js      | 22 +++++++
+ tests/unit/oauth-browser-flow.test.js      | 37 +++++++++++
+ 10 files changed, 212 insertions(+), 62 deletions(-)
+ create mode 100644 src/shared/utils/oauthBrowserFlow.js
+ create mode 100644 tests/unit/internal-cli-token-auth.test.js
+ create mode 100644 tests/unit/oauth-browser-flow.test.js
+
+diff --git a/src/shared/components/OAuthModal.js b/src/shared/components/OAuthModal.js
+index 805301d..d5fd18f 100644
+--- a/src/shared/components/OAuthModal.js
++++ b/src/shared/components/OAuthModal.js
+@@ -4,6 +4,12 @@ import { useState, useEffect, useRef, useCallback } from "react";
+ import PropTypes from "prop-types";
+ import { Modal, Button, Input } from "@/shared/components";
+ import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
++import {
++  CODEX_LOOPBACK_REDIRECT_URI,
++  hasMatchingOAuthState,
++  isLoopbackBrowserHostname,
++  shouldStartCodexProxy,
++} from "@/shared/utils/oauthBrowserFlow";
+ 
+ // Providers using the dynamic-port local callback proxy.
+ // Browser OAuth: popup → auto callback → auto exchange → poll-status.
+@@ -52,27 +58,17 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+   const openedRef = useRef(false);
+   const { copied, copy } = useCopyToClipboard();
+ 
+-  // State for client-only values to avoid hydration mismatch
+-  const [isLocalhost, setIsLocalhost] = useState(false);
+-  const [placeholderUrl, setPlaceholderUrl] = useState("/callback?code=...");
+   const callbackProcessedRef = useRef(false);
+ 
+-  // Detect if running on localhost (client-side only)
+-  useEffect(() => {
+-    if (typeof window !== "undefined") {
+-      setIsLocalhost(
+-        window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+-      );
+-      setPlaceholderUrl(`${window.location.origin}/callback?code=...`);
+-    }
+-  }, []);
+-
+   // Define all useCallback hooks BEFORE the useEffects that reference them
+ 
+   // Exchange tokens
+   const exchangeTokens = useCallback(async (code, state) => {
+     if (!authData) return;
+     try {
++      if (provider === "codex" && !hasMatchingOAuthState(authData.state, state)) {
++        throw new Error("OAuth state mismatch. Start the Codex connection again.");
++      }
+       const res = await fetch(`/api/oauth/${provider}/exchange`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+@@ -293,9 +289,10 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+ 
+       // Authorization code flow - build redirect URI (some providers require fixed ports)
+       const appPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
++      const browserIsLoopback = isLoopbackBrowserHostname(window.location.hostname);
+       let redirectUri;
+       if (provider === "codex") {
+-        redirectUri = "http://localhost:1455/auth/callback";
++        redirectUri = CODEX_LOOPBACK_REDIRECT_URI;
+       } else if (provider === "xai") {
+         redirectUri = "http://127.0.0.1:56121/callback";
+       } else {
+@@ -315,7 +312,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+       // Codex: start proxy with server-side session (auto-exchange) + fallback to channels
+       let codexProxyActive = false;
+       let codexServerSide = false;
+-      if (provider === "codex") {
++      if (provider === "codex" && shouldStartCodexProxy(window.location.hostname)) {
+         try {
+           const proxyUrl = new URL(`/api/oauth/codex/start-proxy`, window.location.origin);
+           proxyUrl.searchParams.set("app_port", appPort);
+@@ -380,10 +377,10 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+         if (!popupRef.current) {
+           setStep("input");
+         }
+-      } else if (!isLocalhost || provider === "codex" || provider === "xai") {
++      } else if (!browserIsLoopback || provider === "codex" || provider === "xai") {
+         // Non-localhost or proxy failed: manual input mode
+         setStep("input");
+-        window.open(data.authUrl, "_blank");
++        window.open(data.authUrl, "_blank", "noopener,noreferrer");
+       } else {
+         // Localhost (non-Codex/xAI): Open popup and wait for message
+         setStep("waiting");
+@@ -396,7 +393,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+       setError(err.message);
+       setStep("error");
+     }
+-  }, [provider, isLocalhost, startPolling, oauthMeta, idcConfig, authMode, startProxyFlow]);
++  }, [provider, startPolling, oauthMeta, idcConfig, authMode, startProxyFlow]);
+ 
+   // Reset state and start OAuth when modal opens
+   useEffect(() => {
+@@ -675,9 +672,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+   const modalTitle = isXaiProvider ? "Connect Grok Build OAuth" : `Connect ${providerInfo.name}`;
+   const manualPlaceholder = isXaiProvider
+     ? "http://127.0.0.1:56121/callback?code=... or copied code"
+-    : isKimchiProvider
+-      ? `${placeholderUrl.replace("code=...", "token=...")} or copied token`
+-      : placeholderUrl;
++    : provider === "codex"
++      ? `${CODEX_LOOPBACK_REDIRECT_URI}?code=...&state=...`
++      : isKimchiProvider
++        ? "/callback?token=... or copied token"
++        : "/callback?code=...";
+ 
+   return (
+     <Modal isOpen={isOpen} title={modalTitle} onClose={handleClose} size="lg">
+@@ -759,22 +758,26 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+         {/* Waiting + Manual Input combined (non-device-code, non-proxy) */}
+         {(step === "waiting" || step === "input") && !isDeviceCode && !PROXY_OAUTH_PROVIDERS.has(provider) && (
+           <>
+-            {/* Option A: Auto via popup */}
+-            <div className="flex items-center gap-2 px-3 py-2 border border-border rounded-lg bg-sidebar/50">
+-              <span className="material-symbols-outlined text-base text-primary animate-spin">
+-                progress_activity
+-              </span>
+-              <span className="text-sm">
+-                {isXaiProvider ? "Waiting for Grok Build OAuth…" : "Waiting for popup authorization…"}
+-              </span>
+-            </div>
++            {step === "waiting" && (
++              <>
++                {/* Option A: Auto via popup */}
++                <div className="flex items-center gap-2 px-3 py-2 border border-border rounded-lg bg-sidebar/50">
++                  <span className="material-symbols-outlined text-base text-primary animate-spin">
++                    progress_activity
++                  </span>
++                  <span className="text-sm">
++                    {isXaiProvider ? "Waiting for Grok Build OAuth…" : "Waiting for popup authorization…"}
++                  </span>
++                </div>
+ 
+-            {/* Divider */}
+-            <div className="flex items-center gap-3 my-1">
+-              <div className="flex-1 h-px bg-border" />
+-              <span className="text-xs text-text-muted uppercase tracking-wider">Or paste callback URL manually</span>
+-              <div className="flex-1 h-px bg-border" />
+-            </div>
++                {/* Divider */}
++                <div className="flex items-center gap-3 my-1">
++                  <div className="flex-1 h-px bg-border" />
++                  <span className="text-xs text-text-muted uppercase tracking-wider">Or paste callback URL manually</span>
++                  <div className="flex-1 h-px bg-border" />
++                </div>
++              </>
++            )}
+ 
+             {/* Option B: Manual paste */}
+             <div className="space-y-4">
+diff --git a/src/shared/utils/oauthBrowserFlow.js b/src/shared/utils/oauthBrowserFlow.js
+new file mode 100644
+index 0000000..ff3a920
+--- /dev/null
++++ b/src/shared/utils/oauthBrowserFlow.js
+@@ -0,0 +1,14 @@
++export const CODEX_LOOPBACK_REDIRECT_URI = "http://localhost:1455/auth/callback";
++
++export function isLoopbackBrowserHostname(hostname) {
++  const normalized = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
++  return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1";
++}
++
++export function shouldStartCodexProxy(hostname) {
++  return isLoopbackBrowserHostname(hostname);
++}
++
++export function hasMatchingOAuthState(expectedState, receivedState) {
++  return Boolean(expectedState && receivedState && expectedState === receivedState);
++}
+diff --git a/src/sse/handlers/chat.js b/src/sse/handlers/chat.js
+index 8ae048e..b1e9068 100644
+--- a/src/sse/handlers/chat.js
++++ b/src/sse/handlers/chat.js
+@@ -5,7 +5,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { handleAntigravityQuotaError } from "../services/antigravityQuota.js";
+ import { getSettings } from "@/lib/localDb";
+@@ -64,14 +64,10 @@ export async function handleChat(request, clientRawRequest = null) {
+   // Enforce API key if enabled in settings
+   const settings = await getSettings();
+   if (settings.requireApiKey) {
+-    if (!apiKey) {
+-      log.warn("AUTH", "Missing API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    }
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) {
+-      log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++    if (!(await isApiRequestAuthorized(request))) {
++      const message = apiKey ? "Invalid API key" : "Missing API key";
++      log.warn("AUTH", `${message} (requireApiKey=true)`);
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, message);
+     }
+   }
+ 
+diff --git a/src/sse/handlers/embeddings.js b/src/sse/handlers/embeddings.js
+index 45e4d17..db2e8a9 100644
+--- a/src/sse/handlers/embeddings.js
++++ b/src/sse/handlers/embeddings.js
+@@ -3,7 +3,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getModelInfo } from "../services/model.js";
+@@ -54,14 +54,10 @@ export async function handleEmbeddings(request) {
+   // Enforce API key if enabled in settings
+   const settings = await getSettings();
+   if (settings.requireApiKey) {
+-    if (!apiKey) {
+-      log.warn("AUTH", "Missing API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    }
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) {
+-      log.warn("AUTH", "Invalid API key (requireApiKey=true)");
+-      return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++    if (!(await isApiRequestAuthorized(request))) {
++      const message = apiKey ? "Invalid API key" : "Missing API key";
++      log.warn("AUTH", `${message} (requireApiKey=true)`);
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, message);
+     }
+   }
+ 
+diff --git a/src/sse/handlers/imageGeneration.js b/src/sse/handlers/imageGeneration.js
+index 78e738d..26b6a65 100644
+--- a/src/sse/handlers/imageGeneration.js
++++ b/src/sse/handlers/imageGeneration.js
+@@ -3,7 +3,7 @@ import {
+   markAccountUnavailable,
+   clearAccountError,
+   extractApiKey,
+-  isValidApiKey,
++  isApiRequestAuthorized,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+ import { getModelInfo, getComboModels } from "../services/model.js";
+@@ -38,9 +38,9 @@ export async function handleImageGeneration(request) {
+   const apiKey = extractApiKey(request);
+   const settings = await getSettings();
+   if (settings.requireApiKey) {
+-    if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++    if (!(await isApiRequestAuthorized(request))) {
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, apiKey ? "Invalid API key" : "Missing API key");
++    }
+   }
+ 
+   if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+diff --git a/src/sse/handlers/stt.js b/src/sse/handlers/stt.js
+index 1840965..7b431d9 100644
+--- a/src/sse/handlers/stt.js
++++ b/src/sse/handlers/stt.js
+@@ -1,5 +1,5 @@
+ import {
+-  extractApiKey, isValidApiKey,
++  extractApiKey, isApiRequestAuthorized,
+   getProviderCredentials, markAccountUnavailable,
+ } from "../services/auth.js";
+ import { getSettings } from "@/lib/localDb";
+@@ -31,9 +31,9 @@ export async function handleStt(request) {
+   const settings = await getSettings();
+   if (settings.requireApiKey) {
+     const apiKey = extractApiKey(request);
+-    if (!apiKey) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Missing API key");
+-    const valid = await isValidApiKey(apiKey);
+-    if (!valid) return errorResponse(HTTP_STATUS.UNAUTHORIZED, "Invalid API key");
++    if (!(await isApiRequestAuthorized(request))) {
++      return errorResponse(HTTP_STATUS.UNAUTHORIZED, apiKey ? "Invalid API key" : "Missing API key");
++    }
+   }
+ 
+   if (!modelStr) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
+diff --git a/src/sse/services/auth.js b/src/sse/services/auth.js
+index d85c490..8cae124 100644
+--- a/src/sse/services/auth.js
++++ b/src/sse/services/auth.js
+@@ -4,12 +4,16 @@ import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLock
+ import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+ import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
+ import { getAntigravityQuotaCache } from "./antigravityQuota.js";
++import { getConsistentMachineId } from "@/shared/utils/machineId";
+ import * as log from "../utils/logger.js";
+ 
+ // Mutex to prevent race conditions during account selection
+ let selectionMutex = Promise.resolve();
+ 
+ const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
++const CLI_TOKEN_HEADER = "x-9r-cli-token";
++const CLI_TOKEN_SALT = "9r-cli-auth";
++let cachedCliToken = null;
+ 
+ function githubMonthlyResetMs(status, errorText, provider) {
+   if (resolveProviderId(provider) !== "github" || Number(status) !== 402) return null;
+@@ -362,3 +366,16 @@ export async function isValidApiKey(apiKey) {
+   if (!apiKey) return false;
+   return await validateApiKey(apiKey);
+ }
++
++export async function hasValidCliToken(request) {
++  const suppliedToken = request.headers.get(CLI_TOKEN_HEADER);
++  if (!suppliedToken) return false;
++  cachedCliToken ||= await getConsistentMachineId(CLI_TOKEN_SALT);
++  return suppliedToken === cachedCliToken;
++}
++
++export async function isApiRequestAuthorized(request) {
++  const apiKey = extractApiKey(request);
++  if (apiKey) return await isValidApiKey(apiKey);
++  return await hasValidCliToken(request);
++}
+diff --git a/tests/unit/internal-cli-token-auth.test.js b/tests/unit/internal-cli-token-auth.test.js
+new file mode 100644
+index 0000000..71668a7
+--- /dev/null
++++ b/tests/unit/internal-cli-token-auth.test.js
+@@ -0,0 +1,65 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++
++const mocks = vi.hoisted(() => ({
++  getConsistentMachineId: vi.fn(),
++  validateApiKey: vi.fn(),
++}));
++
++vi.mock("@/lib/localDb", () => ({
++  getProviderConnections: vi.fn(),
++  validateApiKey: mocks.validateApiKey,
++  updateProviderConnection: vi.fn(),
++  getSettings: vi.fn(),
++  getProxyPools: vi.fn(),
++}));
++
++vi.mock("@/shared/utils/machineId", () => ({
++  getConsistentMachineId: mocks.getConsistentMachineId,
++}));
++
++describe("internal CLI token API authentication", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    mocks.getConsistentMachineId.mockResolvedValue("internal-cli-token");
++    mocks.validateApiKey.mockResolvedValue(false);
++  });
++
++  it("accepts the server-generated token used by hosted model probes", async () => {
++    const { hasValidCliToken } = await import("../../src/sse/services/auth.js");
++    const request = new Request("http://127.0.0.1/api/v1/chat/completions", {
++      headers: { "x-9r-cli-token": "internal-cli-token" },
++    });
++
++    await expect(hasValidCliToken(request)).resolves.toBe(true);
++    expect(mocks.getConsistentMachineId).toHaveBeenCalledWith("9r-cli-auth");
++  });
++
++  it("rejects missing or incorrect internal tokens", async () => {
++    const { hasValidCliToken } = await import("../../src/sse/services/auth.js");
++
++    await expect(hasValidCliToken(new Request("http://127.0.0.1"))).resolves.toBe(false);
++    await expect(hasValidCliToken(new Request("http://127.0.0.1", {
++      headers: { "x-9r-cli-token": "wrong" },
++    }))).resolves.toBe(false);
++  });
++
++  it("authorizes internal probes without accepting external keyless requests", async () => {
++    const { isApiRequestAuthorized } = await import("../../src/sse/services/auth.js");
++
++    await expect(isApiRequestAuthorized(new Request("http://127.0.0.1", {
++      headers: { "x-9r-cli-token": "internal-cli-token" },
++    }))).resolves.toBe(true);
++    await expect(isApiRequestAuthorized(new Request("https://router.example"))).resolves.toBe(false);
++  });
++
++  it("still validates supplied gateway API keys", async () => {
++    const { isApiRequestAuthorized } = await import("../../src/sse/services/auth.js");
++    mocks.validateApiKey.mockResolvedValueOnce(true);
++
++    const request = new Request("https://router.example", {
++      headers: { authorization: "Bearer sk-router" },
++    });
++    await expect(isApiRequestAuthorized(request)).resolves.toBe(true);
++    expect(mocks.validateApiKey).toHaveBeenCalledWith("sk-router");
++  });
++});
+diff --git a/tests/unit/model-test-routing.test.js b/tests/unit/model-test-routing.test.js
+index 3eaa572..1c55e40 100644
+--- a/tests/unit/model-test-routing.test.js
++++ b/tests/unit/model-test-routing.test.js
+@@ -72,6 +72,28 @@ describe("model test route kind routing", () => {
+     );
+   });
+ 
++  it("uses the internal CLI token when no gateway API key exists", async () => {
++    mocks.getApiKeys.mockResolvedValue([]);
++
++    const { POST } = await import("../../src/app/api/models/test/route.js");
++    const req = new Request("http://localhost/api/models/test", {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ model: "codex/gpt-5.6-sol", kind: "chat" }),
++    });
++
++    const res = await POST(req);
++    expect(res.status).toBe(200);
++    expect(global.fetch).toHaveBeenCalledWith(
++      expect.stringContaining("/api/v1/chat/completions"),
++      expect.objectContaining({
++        headers: expect.objectContaining({ "x-9r-cli-token": "cli-token" }),
++      })
++    );
++    const [, options] = global.fetch.mock.calls[0];
++    expect(options.headers.Authorization).toBeUndefined();
++  });
++
+   it("routes embedding model tests to /api/v1/embeddings", async () => {
+     global.fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+       data: [{ embedding: [0.1, 0.2] }],
+diff --git a/tests/unit/oauth-browser-flow.test.js b/tests/unit/oauth-browser-flow.test.js
+new file mode 100644
+index 0000000..91b46f8
+--- /dev/null
++++ b/tests/unit/oauth-browser-flow.test.js
+@@ -0,0 +1,37 @@
++import { describe, expect, it } from "vitest";
++
++import {
++  CODEX_LOOPBACK_REDIRECT_URI,
++  hasMatchingOAuthState,
++  isLoopbackBrowserHostname,
++  shouldStartCodexProxy,
++} from "../../src/shared/utils/oauthBrowserFlow.js";
++
++describe("hosted Codex browser OAuth flow", () => {
++  it("keeps the Codex CLI loopback redirect URI", () => {
++    expect(CODEX_LOOPBACK_REDIRECT_URI).toBe("http://localhost:1455/auth/callback");
++  });
++
++  it.each(["localhost", "127.0.0.1", "::1", "[::1]"])(
++    "allows the local callback proxy on %s",
++    (hostname) => {
++      expect(isLoopbackBrowserHostname(hostname)).toBe(true);
++      expect(shouldStartCodexProxy(hostname)).toBe(true);
++    }
++  );
++
++  it.each(["router.example", "ninerouter-render-xvkc.onrender.com", "192.168.1.10", ""])(
++    "uses manual callback entry on remote host %s",
++    (hostname) => {
++      expect(isLoopbackBrowserHostname(hostname)).toBe(false);
++      expect(shouldStartCodexProxy(hostname)).toBe(false);
++    }
++  );
++
++  it("requires an exact non-empty state match before exchange", () => {
++    expect(hasMatchingOAuthState("expected", "expected")).toBe(true);
++    expect(hasMatchingOAuthState("expected", "different")).toBe(false);
++    expect(hasMatchingOAuthState("expected", null)).toBe(false);
++    expect(hasMatchingOAuthState(null, null)).toBe(false);
++  });
++});
+-- 
+2.39.5 (Apple Git-154)
+

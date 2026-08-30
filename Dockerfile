@@ -6,15 +6,14 @@ RUN apt-get update && \
     apt-get install -y git && \
     rm -rf /var/lib/apt/lists/*
 
-RUN git clone https://github.com/decolua/9router.git .
+RUN git clone --branch v0.5.59 --depth 1 https://github.com/decolua/9router.git . && \
+    test "$(git rev-parse HEAD)" = "90b52e06ffd666b7929554211474d01588f6b1f8"
 
-RUN git fetch origin pull/3126/head:hosted-oauth && \
-    git checkout hosted-oauth
-
-COPY 0001-feat-oauth-relay-hosted-Codex-callback.patch /tmp/codex-oauth.patch
+COPY 0001-fix-hosted-Codex-OAuth-and-model-probes.patch /tmp/codex-oauth.patch
 RUN git apply --check /tmp/codex-oauth.patch && \
     git apply /tmp/codex-oauth.patch && \
-    git diff --check
+    git diff --check && \
+    ! git grep -n -E "relay_token|oauth relay|Automatic hosted Codex callback" -- src
 
 COPY render-build-id.txt /app/public/render-build-id.txt
 
