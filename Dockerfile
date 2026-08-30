@@ -11,6 +11,11 @@ RUN git clone https://github.com/decolua/9router.git .
 RUN git fetch origin pull/3126/head:hosted-oauth && \
     git checkout hosted-oauth
 
+COPY 0001-feat-oauth-relay-hosted-Codex-callback.patch /tmp/codex-oauth.patch
+RUN git apply --check /tmp/codex-oauth.patch && \
+    git apply /tmp/codex-oauth.patch && \
+    git diff --check
+
 RUN git log -1 --oneline
 
 RUN npm install

@@ -1,0 +1,966 @@
+From 502826e4b7c321058e11db5bb0b997df73277432 Mon Sep 17 00:00:00 2001
+From: Min Thant Htoo <minthanthtoo.cs@gmail.com>
+Date: Sun, 30 Aug 2026 13:40:34 +0630
+Subject: [PATCH] feat(oauth): relay hosted Codex callback
+
+---
+ cli/cli.js                                    |  13 ++
+ cli/src/cli/commands/oauthRelay.js            | 201 ++++++++++++++++++
+ .../api/oauth/[provider]/[action]/route.js    |  56 ++++-
+ src/dashboardGuard.js                         |   1 +
+ src/lib/oauth/codexRelay.js                   | 174 +++++++++++++++
+ src/shared/components/OAuthModal.js           |  90 ++++++--
+ src/shared/utils/oauthRedirect.js             |  18 ++
+ tests/unit/codex-relay-session.test.js        |  87 ++++++++
+ tests/unit/dashboard-guard.test.js            |   8 +
+ tests/unit/oauth-redirect.test.js             |  38 ++++
+ tests/unit/oauth-relay-command.test.js        |  53 +++++
+ 11 files changed, 718 insertions(+), 21 deletions(-)
+ create mode 100644 cli/src/cli/commands/oauthRelay.js
+ create mode 100644 src/lib/oauth/codexRelay.js
+ create mode 100644 src/shared/utils/oauthRedirect.js
+ create mode 100644 tests/unit/codex-relay-session.test.js
+ create mode 100644 tests/unit/oauth-redirect.test.js
+ create mode 100644 tests/unit/oauth-relay-command.test.js
+
+diff --git a/cli/cli.js b/cli/cli.js
+index 703039dd..7eaa4e3c 100755
+--- a/cli/cli.js
++++ b/cli/cli.js
+@@ -80,6 +80,17 @@ if (args[0] === "xai" && args[1] === "video") {
+   return;
+ }
+ 
++if (args[0] === "oauth" && args[1] === "relay") {
++  const { run } = require("./src/cli/commands/oauthRelay");
++  run(args.slice(2))
++    .then((code) => process.exit(code))
++    .catch((err) => {
++      console.error(`❌ ${err?.message || err}`);
++      process.exit(1);
++    });
++  return;
++}
++
+ // Self-heal SQLite runtime deps (sql.js + better-sqlite3) into ~/.9router/runtime
+ // so the server can resolve them via NODE_PATH. Best-effort — sql.js is required,
+ // better-sqlite3 is optional. Logs to stderr only on failure.
+@@ -154,6 +165,8 @@ Options:
+   -v, --version       Show version
+ 
+ Commands:
++  oauth relay --server https://your-9router.example.com
++                      Relay the fixed Codex localhost callback to hosted 9Router
+   xai video --prompt "..." --output video.mp4
+                       Generate a Grok Imagine video via the running gateway
+                       (see: ${APP_NAME} xai video --help)
+diff --git a/cli/src/cli/commands/oauthRelay.js b/cli/src/cli/commands/oauthRelay.js
+new file mode 100644
+index 00000000..637ff575
+--- /dev/null
++++ b/cli/src/cli/commands/oauthRelay.js
+@@ -0,0 +1,201 @@
++const http = require("node:http");
++
++const RELAY_HOST = "127.0.0.1";
++const RELAY_PORT = 1455;
++const CALLBACK_PATH = "/auth/callback";
++const CALLBACK_URL = `http://localhost:${RELAY_PORT}${CALLBACK_PATH}`;
++const SESSION_TTL_MS = 5 * 60 * 1000;
++
++function isLoopbackHostname(hostname) {
++  return ["localhost", "127.0.0.1", "::1"].includes(String(hostname || "").toLowerCase());
++}
++
++function normalizeServerOrigin(value) {
++  let parsed;
++  try {
++    parsed = new URL(value);
++  } catch {
++    throw new Error("--server must be a valid URL");
++  }
++  const allowedProtocol = parsed.protocol === "https:"
++    || (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname));
++  if (!allowedProtocol || parsed.username || parsed.password) {
++    throw new Error("--server must use HTTPS (HTTP is allowed only for loopback development)");
++  }
++  return parsed.origin;
++}
++
++function validateStartRequest(requestUrl, configuredServerOrigin) {
++  const serverOrigin = normalizeServerOrigin(requestUrl.searchParams.get("server"));
++  if (serverOrigin !== configuredServerOrigin) throw new Error("Relay server origin mismatch");
++
++  const state = requestUrl.searchParams.get("state") || "";
++  const relayToken = requestUrl.searchParams.get("relay_token") || "";
++  const rawAuthUrl = requestUrl.searchParams.get("auth_url") || "";
++  if (state.length < 16 || relayToken.length < 32) throw new Error("Invalid relay session parameters");
++
++  let authUrl;
++  try {
++    authUrl = new URL(rawAuthUrl);
++  } catch {
++    throw new Error("Invalid OpenAI authorization URL");
++  }
++  if (authUrl.origin !== "https://auth.openai.com" || authUrl.pathname !== "/oauth/authorize") {
++    throw new Error("Unexpected OpenAI authorization endpoint");
++  }
++  if (authUrl.searchParams.get("state") !== state) throw new Error("OAuth state mismatch");
++  if (authUrl.searchParams.get("redirect_uri") !== CALLBACK_URL) {
++    throw new Error("Unexpected Codex redirect URI");
++  }
++
++  return {
++    serverOrigin,
++    state,
++    relayToken,
++    authUrl: authUrl.toString(),
++    expiresAt: Date.now() + SESSION_TTL_MS,
++  };
++}
++
++function escapeHtml(value) {
++  return String(value)
++    .replace(/&/g, "&amp;")
++    .replace(/</g, "&lt;")
++    .replace(/>/g, "&gt;")
++    .replace(/"/g, "&quot;")
++    .replace(/'/g, "&#39;");
++}
++
++function resultPage(success, message) {
++  const title = success ? "Authorization Successful" : "Authorization Failed";
++  const color = success ? "#22c55e" : "#ef4444";
++  return `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>${title}</title>
++<style>body{font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f5f5f5}.c{max-width:34rem;padding:2rem;text-align:center;background:white;border-radius:12px;box-shadow:0 2px 12px #0002}h1{color:${color}}p{color:#555}</style></head>
++<body><main class="c"><h1>${title}</h1><p>${escapeHtml(message)}</p></main></body></html>`;
++}
++
++async function postCallback(session, callbackUrl) {
++  const controller = new AbortController();
++  const timeout = setTimeout(() => controller.abort(), 30_000);
++  try {
++    const response = await fetch(`${session.serverOrigin}/api/oauth/codex/relay-callback`, {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({
++        state: callbackUrl.searchParams.get("state"),
++        code: callbackUrl.searchParams.get("code"),
++        error: callbackUrl.searchParams.get("error"),
++        errorDescription: callbackUrl.searchParams.get("error_description"),
++        relayToken: session.relayToken,
++      }),
++      signal: controller.signal,
++    });
++    const data = await response.json().catch(() => ({}));
++    if (!response.ok) throw new Error(data.error || `Render relay returned HTTP ${response.status}`);
++    return data;
++  } finally {
++    clearTimeout(timeout);
++  }
++}
++
++function parseArgs(args) {
++  if (args.includes("--help") || args.includes("-h")) return { help: true };
++  const serverIndex = args.findIndex((arg) => arg === "--server" || arg === "-s");
++  if (serverIndex < 0 || !args[serverIndex + 1]) throw new Error("Missing required --server URL");
++  return { serverOrigin: normalizeServerOrigin(args[serverIndex + 1]) };
++}
++
++async function run(args = []) {
++  let options;
++  try {
++    options = parseArgs(args);
++  } catch (err) {
++    console.error(`❌ ${err.message}`);
++    console.error("Usage: 9router oauth relay --server https://your-9router.example.com");
++    return 1;
++  }
++  if (options.help) {
++    console.log(`Usage: 9router oauth relay --server <url>\n\nListens once on ${CALLBACK_URL} and securely relays a Codex OAuth callback to your hosted 9Router.`);
++    return 0;
++  }
++
++  let session = null;
++  let shuttingDown = false;
++  const server = http.createServer(async (req, res) => {
++    const requestUrl = new URL(req.url, `http://localhost:${RELAY_PORT}`);
++    if (requestUrl.pathname === "/health") {
++      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
++      res.end(JSON.stringify({ ready: true }));
++      return;
++    }
++
++    if (requestUrl.pathname === "/start") {
++      try {
++        session = validateStartRequest(requestUrl, options.serverOrigin);
++        res.writeHead(302, {
++          Location: session.authUrl,
++          "Cache-Control": "no-store",
++          "Referrer-Policy": "no-referrer",
++        });
++        res.end();
++        console.log("🔐 OAuth session received. Waiting for OpenAI callback…");
++      } catch (err) {
++        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
++        res.end(resultPage(false, err.message));
++      }
++      return;
++    }
++
++    if (requestUrl.pathname === CALLBACK_PATH) {
++      const origin = req.headers.origin;
++      if (origin && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
++        res.writeHead(403, { "Content-Type": "text/html; charset=utf-8" });
++        res.end(resultPage(false, "Cross-origin callback rejected"));
++        return;
++      }
++      try {
++        if (!session) throw new Error("No prepared Codex OAuth relay session");
++        if (Date.now() > session.expiresAt) throw new Error("Codex OAuth relay session expired");
++        if (requestUrl.searchParams.get("state") !== session.state) throw new Error("OAuth state mismatch");
++        await postCallback(session, requestUrl);
++        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
++        res.end(resultPage(true, "Your hosted 9Router saved the Codex connection. You can close this window."));
++        session = null;
++        shuttingDown = true;
++        res.once("finish", () => server.close());
++      } catch (err) {
++        res.writeHead(400, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
++        res.end(resultPage(false, err.name === "AbortError" ? "Render relay request timed out" : err.message));
++      }
++      return;
++    }
++
++    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
++    res.end("Not found");
++  });
++
++  return await new Promise((resolve) => {
++    server.listen(RELAY_PORT, RELAY_HOST, () => {
++      console.log(`✅ Codex OAuth relay ready for ${options.serverOrigin}`);
++      console.log(`   Listening on ${CALLBACK_URL}`);
++      console.log("   Return to the hosted dashboard and start Codex sign-in.");
++    });
++    server.on("error", (err) => {
++      if (err.code === "EADDRINUSE") {
++        console.error(`❌ Port ${RELAY_PORT} is already in use. Close Codex or another relay and retry.`);
++      } else {
++        console.error(`❌ OAuth relay failed: ${err.message}`);
++      }
++      resolve(1);
++    });
++    server.on("close", () => resolve(shuttingDown ? 0 : 1));
++  });
++}
++
++module.exports = {
++  CALLBACK_URL,
++  normalizeServerOrigin,
++  parseArgs,
++  run,
++  validateStartRequest,
++};
+diff --git a/src/app/api/oauth/[provider]/[action]/route.js b/src/app/api/oauth/[provider]/[action]/route.js
+index 824cad8b..c3411b48 100644
+--- a/src/app/api/oauth/[provider]/[action]/route.js
++++ b/src/app/api/oauth/[provider]/[action]/route.js
+@@ -36,6 +36,13 @@ import {
+ } from "@/lib/oauth/utils/server";
+ import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
+ import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
++import {
++  CODEX_LOOPBACK_REDIRECT_URI,
++  clearCodexRelaySession,
++  completeCodexRelaySession,
++  createCodexRelaySession,
++  getCodexRelaySessionStatus,
++} from "@/lib/oauth/codexRelay";
+ 
+ async function completeXaiManualCode(code, state) {
+   const session = state ? getXaiSessionStatus(state) : null;
+@@ -89,9 +96,14 @@ export async function GET(request, { params }) {
+     const { searchParams } = new URL(request.url);
+ 
+     if (action === "authorize") {
+-      const redirectUri = searchParams.get("redirect_uri") || "http://localhost:8080/callback";
++      const requestedRedirectUri = searchParams.get("redirect_uri") || "http://localhost:8080/callback";
++      // OpenAI's Codex OAuth client is registered to this fixed loopback URI.
++      // Hosted mode reaches Render through the one-time relay session below.
++      const redirectUri = provider === "codex"
++        ? CODEX_LOOPBACK_REDIRECT_URI
++        : requestedRedirectUri;
+       // Collect provider-specific meta params (e.g. gitlab passes baseUrl, clientId, clientSecret)
+-      const reservedParams = new Set(["redirect_uri"]);
++      const reservedParams = new Set(["redirect_uri", "relay"]);
+       const meta = {};
+       searchParams.forEach((value, key) => { if (!reservedParams.has(key)) meta[key] = value; });
+       // Zed: derive native_app_port from the local callback URL so the RSA keypair
+@@ -100,6 +112,17 @@ export async function GET(request, { params }) {
+         try { const p = new URL(redirectUri).port; if (p) meta.nativeAppPort = p; } catch { /* ignore */ }
+       }
+       const authData = await generateAuthData(provider, redirectUri, Object.keys(meta).length ? meta : undefined);
++      if (provider === "codex" && searchParams.get("relay") === "1") {
++        const { relayToken, expiresAt } = createCodexRelaySession(authData);
++        const publicAuthData = { ...authData };
++        delete publicAuthData.codeVerifier;
++        return NextResponse.json({
++          ...publicAuthData,
++          serverSide: true,
++          relayToken,
++          relayExpiresAt: expiresAt,
++        }, { headers: { "Cache-Control": "no-store" } });
++      }
+       return NextResponse.json(authData);
+     }
+ 
+@@ -152,7 +175,7 @@ export async function GET(request, { params }) {
+       else if (provider === "windsurf") session = getWindsurfSessionStatus(state);
+       else if (provider === "zed") session = getZedSessionStatus(state);
+       else if (provider === "xai") session = getXaiSessionStatus(state);
+-      else if (provider === "codex") session = getCodexSessionStatus(state);
++      else if (provider === "codex") session = getCodexRelaySessionStatus(state) || getCodexSessionStatus(state);
+       else return NextResponse.json({ error: "Poll only supported for codex/xai/trae/windsurf/zed" }, { status: 400 });
+       if (!session) return NextResponse.json({ status: "unknown" });
+       if (session.status === "done" || session.status === "error") {
+@@ -161,7 +184,10 @@ export async function GET(request, { params }) {
+         else if (provider === "windsurf") clearWindsurfSession(state);
+         else if (provider === "zed") clearZedSession(state);
+         else if (provider === "xai") clearXaiSession(state);
+-        else clearCodexSession(state);
++        else {
++          clearCodexRelaySession(state);
++          clearCodexSession(state);
++        }
+         return NextResponse.json(payload);
+       }
+       return NextResponse.json({ status: session.status });
+@@ -265,6 +291,23 @@ export async function POST(request, { params }) {
+       return NextResponse.json({ success: ok });
+     }
+ 
++    if (action === "relay-callback") {
++      if (provider !== "codex") {
++        return NextResponse.json({ error: "Relay callback only supported for codex" }, { status: 400 });
++      }
++      const result = await completeCodexRelaySession({
++        state: String(body?.state || ""),
++        code: body?.code ? String(body.code) : null,
++        error: body?.error ? String(body.error) : null,
++        errorDescription: body?.errorDescription ? String(body.errorDescription) : null,
++        relayToken: String(body?.relayToken || ""),
++      });
++      return NextResponse.json(
++        { success: true, ...result },
++        { headers: { "Cache-Control": "no-store" } },
++      );
++    }
++
+     if (action === "exchange") {
+       const { code, redirectUri, codeVerifier, state, meta } = body;
+ 
+@@ -450,6 +493,9 @@ export async function POST(request, { params }) {
+     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+   } catch (error) {
+     console.log("OAuth POST error:", error);
+-    return NextResponse.json({ error: error.message }, { status: 500 });
++    return NextResponse.json(
++      { error: error.message, ...(error.code ? { code: error.code } : {}) },
++      { status: error.statusCode || 500 },
++    );
+   }
+ }
+diff --git a/src/dashboardGuard.js b/src/dashboardGuard.js
+index b5c57139..30da3ba0 100644
+--- a/src/dashboardGuard.js
++++ b/src/dashboardGuard.js
+@@ -28,6 +28,7 @@ const PUBLIC_API_PATHS = [
+   "/api/auth/logout",
+   "/api/auth/status",
+   "/api/auth/oidc",
++  "/api/oauth/codex/relay-callback",
+   "/api/version",
+   "/api/settings/require-login",
+ ];
+diff --git a/src/lib/oauth/codexRelay.js b/src/lib/oauth/codexRelay.js
+new file mode 100644
+index 00000000..a02f5102
+--- /dev/null
++++ b/src/lib/oauth/codexRelay.js
+@@ -0,0 +1,174 @@
++import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
++
++export const CODEX_LOOPBACK_REDIRECT_URI = "http://localhost:1455/auth/callback";
++
++const DEFAULT_SESSION_TTL_MS = 5 * 60 * 1000;
++const SESSION_RETENTION_MS = 5 * 60 * 1000;
++const relaySessions = new Map();
++
++export class CodexRelayError extends Error {
++  constructor(message, statusCode = 400, code = "codex_relay_error") {
++    super(message);
++    this.name = "CodexRelayError";
++    this.statusCode = statusCode;
++    this.code = code;
++  }
++}
++
++function hashRelayToken(token) {
++  return createHash("sha256").update(String(token || "")).digest();
++}
++
++function hasValidRelayToken(session, relayToken) {
++  if (!session?.relayTokenHash || !relayToken) return false;
++  const suppliedHash = hashRelayToken(relayToken);
++  return suppliedHash.length === session.relayTokenHash.length
++    && timingSafeEqual(suppliedHash, session.relayTokenHash);
++}
++
++function pruneSessions(now) {
++  for (const [state, session] of relaySessions) {
++    if (now > session.expiresAt + SESSION_RETENTION_MS) relaySessions.delete(state);
++  }
++}
++
++function expirePendingSession(session, now) {
++  if (session.status === "pending" && now > session.expiresAt) {
++    session.status = "error";
++    session.error = "Codex OAuth relay session expired; restart the login flow";
++    session.errorCode = "relay_session_expired";
++    session.codeVerifier = null;
++  }
++}
++
++function publicSession(session) {
++  if (!session) return null;
++  return {
++    status: session.status,
++    expiresAt: session.expiresAt,
++    ...(session.connectionId ? { connectionId: session.connectionId } : {}),
++    ...(session.email ? { email: session.email } : {}),
++    ...(session.error ? { error: session.error } : {}),
++    ...(session.errorCode ? { errorCode: session.errorCode } : {}),
++  };
++}
++
++/**
++ * Create a short-lived, one-time Codex relay session.
++ * The PKCE verifier stays server-side; only the random relay token is returned.
++ */
++export function createCodexRelaySession(
++  { state, codeVerifier, redirectUri },
++  { now = Date.now(), ttlMs = DEFAULT_SESSION_TTL_MS } = {},
++) {
++  if (!state || !codeVerifier) {
++    throw new CodexRelayError("Missing Codex OAuth state or PKCE verifier");
++  }
++  if (redirectUri !== CODEX_LOOPBACK_REDIRECT_URI) {
++    throw new CodexRelayError("Invalid Codex OAuth redirect URI");
++  }
++
++  pruneSessions(now);
++  const relayToken = randomBytes(32).toString("base64url");
++  const expiresAt = now + ttlMs;
++  relaySessions.set(state, {
++    state,
++    codeVerifier,
++    redirectUri,
++    relayTokenHash: hashRelayToken(relayToken),
++    status: "pending",
++    createdAt: now,
++    expiresAt,
++  });
++
++  return { relayToken, expiresAt };
++}
++
++export function getCodexRelaySessionStatus(state, { now = Date.now() } = {}) {
++  const session = relaySessions.get(state);
++  if (!session) return null;
++  expirePendingSession(session, now);
++  return publicSession(session);
++}
++
++export function clearCodexRelaySession(state) {
++  relaySessions.delete(state);
++}
++
++/**
++ * Validate a relayed callback, exchange its one-time code, and persist the
++ * resulting provider connection. Repeated successful callbacks are idempotent.
++ */
++export async function completeCodexRelaySession(
++  { state, code, error, errorDescription, relayToken },
++  dependencies = {},
++) {
++  const now = dependencies.now ?? Date.now();
++  const session = relaySessions.get(state);
++  if (!session) {
++    throw new CodexRelayError(
++      "Codex OAuth relay session not found; restart the login flow",
++      404,
++      "relay_session_not_found",
++    );
++  }
++
++  expirePendingSession(session, now);
++  if (!hasValidRelayToken(session, relayToken)) {
++    throw new CodexRelayError("Invalid Codex OAuth relay token", 403, "invalid_relay_token");
++  }
++  if (session.status === "done") return publicSession(session);
++  if (session.status === "processing") {
++    throw new CodexRelayError("Codex OAuth callback is already being processed", 409, "relay_in_progress");
++  }
++  if (session.status === "error") {
++    const expired = session.errorCode === "relay_session_expired";
++    throw new CodexRelayError(session.error, expired ? 410 : 409, session.errorCode);
++  }
++
++  session.status = "processing";
++  try {
++    if (error) throw new CodexRelayError(errorDescription || error, 400, "oauth_callback_error");
++    if (!code) throw new CodexRelayError("No authorization code received", 400, "missing_code");
++
++    const exchangeTokens = dependencies.exchangeTokens
++      || (await import("./providers.js")).exchangeTokens;
++    const createProviderConnection = dependencies.createProviderConnection
++      || (await import("@/models")).createProviderConnection;
++
++    const tokenData = await exchangeTokens(
++      "codex",
++      code,
++      session.redirectUri,
++      session.codeVerifier,
++      state,
++    );
++    const connection = await createProviderConnection({
++      provider: "codex",
++      authType: "oauth",
++      ...tokenData,
++      expiresAt: tokenData.expiresIn
++        ? new Date(now + tokenData.expiresIn * 1000).toISOString()
++        : null,
++      testStatus: "active",
++    });
++
++    session.status = "done";
++    session.connectionId = connection.id;
++    session.email = connection.email;
++    session.codeVerifier = null;
++    return publicSession(session);
++  } catch (err) {
++    session.status = "error";
++    session.error = err?.message || "Codex OAuth relay failed";
++    session.errorCode = err?.code || "relay_exchange_failed";
++    session.codeVerifier = null;
++    throw err;
++  }
++}
++
++export const __test__ = {
++  clearAllSessions() {
++    relaySessions.clear();
++  },
++};
+diff --git a/src/shared/components/OAuthModal.js b/src/shared/components/OAuthModal.js
+index c7ae2976..b0ac0dbf 100644
+--- a/src/shared/components/OAuthModal.js
++++ b/src/shared/components/OAuthModal.js
+@@ -5,6 +5,10 @@ import PropTypes from "prop-types";
+ import { Modal, Button, Input } from "@/shared/components";
+ import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
+ import { isHostedBrowser } from "@/shared/utils/deploymentMode";
++import {
++  buildCodexRelayStartUrl,
++  resolveBrowserOAuthRedirectUri,
++} from "@/shared/utils/oauthRedirect";
+ 
+ // Providers using the dynamic-port local callback proxy.
+ // Browser OAuth: popup → auto callback → auto exchange → poll-status.
+@@ -295,21 +299,17 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+       // Authorization code flow - build redirect URI (some providers require fixed ports)
+       const appPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
+       const hosted = isHostedBrowser();
+-      let redirectUri;
+-      if (hosted) {
+-        // Public callback on this origin (no loopback proxy).
+-        redirectUri = `${window.location.origin}/callback`;
+-      } else if (provider === "codex") {
+-        redirectUri = "http://localhost:1455/auth/callback";
+-      } else if (provider === "xai") {
+-        redirectUri = "http://127.0.0.1:56121/callback";
+-      } else {
+-        redirectUri = `http://localhost:${appPort}/callback`;
+-      }
++      const redirectUri = resolveBrowserOAuthRedirectUri({
++        provider,
++        origin: window.location.origin,
++        appPort,
++        hosted,
++      });
+ 
+       // Build authorize URL first to get codeVerifier/state for codex server-side mode
+       const authorizeUrl = new URL(`/api/oauth/${provider}/authorize`, window.location.origin);
+       authorizeUrl.searchParams.set("redirect_uri", redirectUri);
++      if (provider === "codex" && hosted) authorizeUrl.searchParams.set("relay", "1");
+       if (oauthMeta) {
+         Object.entries(oauthMeta).forEach(([k, v]) => { if (v) authorizeUrl.searchParams.set(k, v); });
+       }
+@@ -317,10 +317,19 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+       const data = await res.json();
+       if (!res.ok) throw new Error(data.error);
+ 
++      const codexRelayStartUrl = provider === "codex" && hosted && data.serverSide
++        ? buildCodexRelayStartUrl({
++            authUrl: data.authUrl,
++            dashboardOrigin: window.location.origin,
++            relayToken: data.relayToken,
++            state: data.state,
++          })
++        : null;
++
+       // Codex: start proxy with server-side session (auto-exchange) + fallback to channels
+       // Hosted: skip loopback proxies (they bind 127.0.0.1 on the server, not the user's browser).
+       let codexProxyActive = false;
+-      let codexServerSide = false;
++      let codexServerSide = !!data.serverSide;
+       if (provider === "codex" && !hosted) {
+         try {
+           const proxyUrl = new URL(`/api/oauth/codex/start-proxy`, window.location.origin);
+@@ -360,7 +369,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+         }
+       }
+ 
+-      setAuthData({ ...data, redirectUri, codexServerSide, xaiServerSide });
++      setAuthData({ ...data, redirectUri, codexServerSide, xaiServerSide, codexRelayStartUrl });
+ 
+       // Guard: device_code providers return authUrl:null from /authorize. Never window.open(null)
+       // (browsers coerce it to the relative path ".../null").
+@@ -373,7 +382,13 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+         throw new Error("No authorization URL returned from OAuth provider");
+       }
+ 
+-      if (provider === "codex" && codexProxyActive) {
++      if (codexRelayStartUrl) {
++        // The local helper validates this bootstrap URL, stores the one-time
++        // relay token in memory, then redirects the tab to OpenAI.
++        setStep("waiting");
++        popupRef.current = window.open(codexRelayStartUrl, "oauth_popup", "width=600,height=700");
++        if (!popupRef.current) setStep("input");
++      } else if (provider === "codex" && codexProxyActive) {
+         // Proxy active: callback will be handled server-side (auto-exchange) or via channels (fallback)
+         setStep("waiting");
+         popupRef.current = window.open(data.authUrl, "oauth_popup", "width=600,height=700");
+@@ -651,6 +666,21 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+         );
+       }
+ 
++      if (provider === "codex" && authData?.relayToken) {
++        if (state !== authData.state) throw new Error("OAuth state mismatch");
++        const res = await fetch("/api/oauth/codex/relay-callback", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ code, state, relayToken: authData.relayToken }),
++        });
++        const data = await res.json();
++        if (!res.ok) throw new Error(data.error);
++        callbackProcessedRef.current = true;
++        setStep("success");
++        onSuccess?.();
++        return;
++      }
++
+       await exchangeTokens(token || code, state);
+     } catch (err) {
+       setError(err.message);
+@@ -683,7 +713,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+     ? "http://127.0.0.1:56121/callback?code=... or copied code"
+     : isKimchiProvider
+       ? `${placeholderUrl.replace("code=...", "token=...")} or copied token`
+-      : placeholderUrl;
++      : provider === "codex"
++        ? "http://localhost:1455/auth/callback?code=...&state=..."
++        : placeholderUrl;
+ 
+   return (
+     <Modal isOpen={isOpen} title={modalTitle} onClose={handleClose} size="lg">
+@@ -771,10 +803,36 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess,
+                 progress_activity
+               </span>
+               <span className="text-sm">
+-                {isXaiProvider ? "Waiting for Grok Build OAuth…" : "Waiting for popup authorization…"}
++                {isXaiProvider
++                  ? "Waiting for Grok Build OAuth…"
++                  : authData?.codexRelayStartUrl
++                    ? "Waiting for the local Codex relay…"
++                    : "Waiting for popup authorization…"}
+               </span>
+             </div>
+ 
++            {authData?.codexRelayStartUrl && (
++              <div className="space-y-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
++                <p className="text-sm font-medium">Automatic hosted Codex callback</p>
++                <p className="text-xs text-text-muted">
++                  Run this once on the computer where your browser is open, then open the relay login:
++                </p>
++                <code className="block break-all rounded bg-sidebar px-3 py-2 text-xs">
++                  9router oauth relay --server {typeof window !== "undefined" ? window.location.origin : "https://your-9router.example.com"}
++                </code>
++                <Button
++                  variant="secondary"
++                  fullWidth
++                  onClick={() => window.open(authData.codexRelayStartUrl, "oauth_popup", "width=600,height=700")}
++                >
++                  Open Codex login through relay
++                </Button>
++                <p className="text-xs text-text-muted">
++                  If the helper is unavailable, use the manual callback URL steps below.
++                </p>
++              </div>
++            )}
++
+             {/* Divider */}
+             <div className="flex items-center gap-3 my-1">
+               <div className="flex-1 h-px bg-border" />
+diff --git a/src/shared/utils/oauthRedirect.js b/src/shared/utils/oauthRedirect.js
+new file mode 100644
+index 00000000..efdf6214
+--- /dev/null
++++ b/src/shared/utils/oauthRedirect.js
+@@ -0,0 +1,18 @@
++export const CODEX_LOOPBACK_REDIRECT_URI = "http://localhost:1455/auth/callback";
++
++export function resolveBrowserOAuthRedirectUri({ provider, origin, appPort, hosted }) {
++  if (provider === "codex") return CODEX_LOOPBACK_REDIRECT_URI;
++  if (hosted) return `${String(origin).replace(/\/+$/, "")}/callback`;
++  if (provider === "xai") return "http://127.0.0.1:56121/callback";
++  return `http://localhost:${appPort}/callback`;
++}
++
++export function buildCodexRelayStartUrl({ authUrl, dashboardOrigin, relayToken, state }) {
++  if (!authUrl || !dashboardOrigin || !relayToken || !state) return null;
++  const relayUrl = new URL("http://localhost:1455/start");
++  relayUrl.searchParams.set("server", dashboardOrigin);
++  relayUrl.searchParams.set("state", state);
++  relayUrl.searchParams.set("relay_token", relayToken);
++  relayUrl.searchParams.set("auth_url", authUrl);
++  return relayUrl.toString();
++}
+diff --git a/tests/unit/codex-relay-session.test.js b/tests/unit/codex-relay-session.test.js
+new file mode 100644
+index 00000000..edbc479d
+--- /dev/null
++++ b/tests/unit/codex-relay-session.test.js
+@@ -0,0 +1,87 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  CODEX_LOOPBACK_REDIRECT_URI,
++  __test__,
++  completeCodexRelaySession,
++  createCodexRelaySession,
++  getCodexRelaySessionStatus,
++} from "../../src/lib/oauth/codexRelay.js";
++
++describe("Codex hosted OAuth relay sessions", () => {
++  beforeEach(() => __test__.clearAllSessions());
++
++  function createSession(now = 1_000) {
++    return createCodexRelaySession({
++      state: "state-1234567890abcdef",
++      codeVerifier: "server-only-verifier",
++      redirectUri: CODEX_LOOPBACK_REDIRECT_URI,
++    }, { now });
++  }
++
++  it("keeps PKCE material server-side and rejects the wrong relay token", async () => {
++    createSession();
++    const status = getCodexRelaySessionStatus("state-1234567890abcdef", { now: 1_001 });
++    expect(status).toEqual(expect.objectContaining({ status: "pending" }));
++    expect(status).not.toHaveProperty("codeVerifier");
++    expect(status).not.toHaveProperty("relayTokenHash");
++
++    await expect(completeCodexRelaySession({
++      state: "state-1234567890abcdef",
++      code: "code-1",
++      relayToken: "wrong-token",
++    }, { now: 1_002 })).rejects.toMatchObject({ statusCode: 403, code: "invalid_relay_token" });
++  });
++
++  it("binds state, verifier, redirect URI, exchange, and persistence", async () => {
++    const { relayToken } = createSession();
++    const exchangeTokens = vi.fn(async () => ({
++      accessToken: "access",
++      refreshToken: "refresh",
++      expiresIn: 3600,
++      email: "user@example.com",
++    }));
++    const createProviderConnection = vi.fn(async (data) => ({ id: "conn-1", ...data }));
++
++    const result = await completeCodexRelaySession({
++      state: "state-1234567890abcdef",
++      code: "code-1",
++      relayToken,
++    }, { now: 2_000, exchangeTokens, createProviderConnection });
++
++    expect(exchangeTokens).toHaveBeenCalledWith(
++      "codex",
++      "code-1",
++      CODEX_LOOPBACK_REDIRECT_URI,
++      "server-only-verifier",
++      "state-1234567890abcdef",
++    );
++    expect(createProviderConnection).toHaveBeenCalledWith(expect.objectContaining({
++      provider: "codex",
++      authType: "oauth",
++      refreshToken: "refresh",
++      testStatus: "active",
++    }));
++    expect(result).toMatchObject({ status: "done", connectionId: "conn-1", email: "user@example.com" });
++
++    const repeated = await completeCodexRelaySession({
++      state: "state-1234567890abcdef",
++      code: "code-1",
++      relayToken,
++    }, { now: 2_001, exchangeTokens, createProviderConnection });
++    expect(repeated.status).toBe("done");
++    expect(exchangeTokens).toHaveBeenCalledTimes(1);
++  });
++
++  it("expires pending sessions after five minutes", async () => {
++    const { relayToken, expiresAt } = createSession();
++    expect(getCodexRelaySessionStatus("state-1234567890abcdef", { now: expiresAt + 1 })).toMatchObject({
++      status: "error",
++      errorCode: "relay_session_expired",
++    });
++    await expect(completeCodexRelaySession({
++      state: "state-1234567890abcdef",
++      code: "code-1",
++      relayToken,
++    }, { now: expiresAt + 1 })).rejects.toMatchObject({ statusCode: 410 });
++  });
++});
+diff --git a/tests/unit/dashboard-guard.test.js b/tests/unit/dashboard-guard.test.js
+index 7022436e..eaacebfc 100644
+--- a/tests/unit/dashboard-guard.test.js
++++ b/tests/unit/dashboard-guard.test.js
+@@ -311,6 +311,14 @@ describe("dashboard guard hosted mode", () => {
+     expect(response.status).toBe(403);
+     expect(response.body.error).toBe("Local only: CLI token required");
+   });
++
++  it("allows the one-time Codex relay callback without a dashboard cookie", async () => {
++    const response = await proxy(request("/api/oauth/codex/relay-callback", {
++      host: "router.example.com",
++    }));
++
++    expect(response).toBe(mocks.nextResponse);
++  });
+ });
+ 
+ describe("dashboard guard helpers", () => {
+diff --git a/tests/unit/oauth-redirect.test.js b/tests/unit/oauth-redirect.test.js
+new file mode 100644
+index 00000000..d55309c5
+--- /dev/null
++++ b/tests/unit/oauth-redirect.test.js
+@@ -0,0 +1,38 @@
++import { describe, expect, it } from "vitest";
++import {
++  CODEX_LOOPBACK_REDIRECT_URI,
++  buildCodexRelayStartUrl,
++  resolveBrowserOAuthRedirectUri,
++} from "../../src/shared/utils/oauthRedirect.js";
++
++describe("hosted OAuth redirect selection", () => {
++  it("keeps Codex on its fixed loopback callback in hosted mode", () => {
++    expect(resolveBrowserOAuthRedirectUri({
++      provider: "codex",
++      origin: "https://router.example.com",
++      appPort: "443",
++      hosted: true,
++    })).toBe(CODEX_LOOPBACK_REDIRECT_URI);
++  });
++
++  it("uses the public callback for ordinary hosted providers", () => {
++    expect(resolveBrowserOAuthRedirectUri({
++      provider: "claude",
++      origin: "https://router.example.com/",
++      appPort: "443",
++      hosted: true,
++    })).toBe("https://router.example.com/callback");
++  });
++
++  it("builds a local relay bootstrap URL without changing the OpenAI URL", () => {
++    const startUrl = new URL(buildCodexRelayStartUrl({
++      authUrl: "https://auth.openai.com/oauth/authorize?state=state-123",
++      dashboardOrigin: "https://router.example.com",
++      relayToken: "relay-token",
++      state: "state-123",
++    }));
++    expect(startUrl.origin + startUrl.pathname).toBe("http://localhost:1455/start");
++    expect(startUrl.searchParams.get("server")).toBe("https://router.example.com");
++    expect(startUrl.searchParams.get("state")).toBe("state-123");
++  });
++});
+diff --git a/tests/unit/oauth-relay-command.test.js b/tests/unit/oauth-relay-command.test.js
+new file mode 100644
+index 00000000..64d41a80
+--- /dev/null
++++ b/tests/unit/oauth-relay-command.test.js
+@@ -0,0 +1,53 @@
++import { createRequire } from "node:module";
++import { describe, expect, it } from "vitest";
++
++const require = createRequire(import.meta.url);
++const {
++  CALLBACK_URL,
++  normalizeServerOrigin,
++  validateStartRequest,
++} = require("../../cli/src/cli/commands/oauthRelay.js");
++
++function startUrl(overrides = {}) {
++  const state = overrides.state || "state-1234567890abcdef";
++  const authUrl = new URL("https://auth.openai.com/oauth/authorize");
++  authUrl.searchParams.set("state", state);
++  authUrl.searchParams.set("redirect_uri", overrides.redirectUri || CALLBACK_URL);
++  const url = new URL("http://localhost:1455/start");
++  url.searchParams.set("server", overrides.server || "https://router.example.com");
++  url.searchParams.set("state", state);
++  url.searchParams.set("relay_token", "relay-token-1234567890-1234567890");
++  url.searchParams.set("auth_url", overrides.authUrl || authUrl.toString());
++  return url;
++}
++
++describe("Codex local OAuth relay command", () => {
++  it("accepts HTTPS servers and loopback HTTP development servers", () => {
++    expect(normalizeServerOrigin("https://router.example.com/path")).toBe("https://router.example.com");
++    expect(normalizeServerOrigin("http://localhost:20128")).toBe("http://localhost:20128");
++    expect(() => normalizeServerOrigin("http://router.example.com")).toThrow(/must use HTTPS/);
++  });
++
++  it("accepts a state-bound OpenAI authorize bootstrap", () => {
++    expect(validateStartRequest(startUrl(), "https://router.example.com")).toMatchObject({
++      serverOrigin: "https://router.example.com",
++      state: "state-1234567890abcdef",
++    });
++  });
++
++  it("rejects origin, state, endpoint, and redirect mismatches", () => {
++    expect(() => validateStartRequest(startUrl(), "https://other.example.com")).toThrow(/origin mismatch/);
++
++    const wrongState = startUrl();
++    const authUrl = new URL(wrongState.searchParams.get("auth_url"));
++    authUrl.searchParams.set("state", "other-state");
++    wrongState.searchParams.set("auth_url", authUrl.toString());
++    expect(() => validateStartRequest(wrongState, "https://router.example.com")).toThrow(/state mismatch/);
++
++    const wrongEndpoint = startUrl({ authUrl: "https://evil.example.com/oauth/authorize?state=state-1234567890abcdef" });
++    expect(() => validateStartRequest(wrongEndpoint, "https://router.example.com")).toThrow(/Unexpected OpenAI/);
++
++    const wrongRedirect = startUrl({ redirectUri: "https://router.example.com/callback" });
++    expect(() => validateStartRequest(wrongRedirect, "https://router.example.com")).toThrow(/redirect URI/);
++  });
++});
+-- 
+2.39.5 (Apple Git-154)
+
