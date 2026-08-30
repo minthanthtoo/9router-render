@@ -8,9 +8,10 @@ RUN apt-get update && \
 
 RUN git clone https://github.com/decolua/9router.git .
 
-# Checkout hosted OAuth implementation
 RUN git fetch origin pull/3126/head:hosted-oauth && \
     git checkout hosted-oauth
+
+RUN git log -1 --oneline
 
 RUN npm install
 RUN npm run build
