@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
 
           origin="https://ninerouter-render-xvkc.onrender.com"
-          expected_build="upstream-v0.5.59-provider-combo-transfer-v1"
+          expected_build="upstream-v0.5.59-provider-combo-transfer-v1-ui-safety-v1"
           for attempt in {1..60}; do
             build="$(curl -fsS --max-time 20 "$origin/render-build-id.txt" || true)"
             if [[ "$build" != "$expected_build" ]]; then
