@@ -24,7 +24,7 @@ RUN chmod 755 /app/tools/provider-migration.mjs /app/tools/provider-migration-en
 RUN git log -1 --oneline
 
 RUN npm install
-RUN npm run build
+RUN NODE_OPTIONS=--max-old-space-size=1280 npm run build
 
 ENV NODE_ENV=production
 ENV HOSTNAME=0.0.0.0
