@@ -90,9 +90,11 @@ openssl rand -hex 32
 Run that command separately for each secret. Do not commit the values to this
 repository or paste them into logs, issues, or chat.
 
-`INITIAL_PASSWORD` is only the bootstrap password. If a persistent database
-already contains a password hash, changing this environment variable does not
-replace that saved password; change it from the dashboard instead.
+`INITIAL_PASSWORD` protects a fresh dashboard even before a password hash exists
+in SQLite. This wrapper also counts that environment-backed credential as a
+configured password, avoiding the upstream UI's false "no password set" warning.
+If a persistent database already contains a password hash, changing
+`INITIAL_PASSWORD` does not replace it; change it from the dashboard instead.
 
 In the pinned v0.5.59 source, model API protection is a database setting rather
 than an environment-variable override. It defaults to enabled on a fresh
