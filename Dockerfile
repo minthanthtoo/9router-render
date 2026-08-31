@@ -12,9 +12,11 @@ RUN git clone --branch v0.5.59 --depth 1 https://github.com/decolua/9router.git 
 COPY 0001-fix-hosted-Codex-OAuth-and-model-probes.patch /tmp/codex-oauth.patch
 COPY 0002-selective-provider-combo-transfer.patch /tmp/selective-transfer.patch
 COPY 0003-count-initial-password-as-configured.patch /tmp/initial-password.patch
+COPY 0004-ui-safety.patch /tmp/ui-safety.patch
 RUN git apply --3way /tmp/codex-oauth.patch && \
     git apply --3way /tmp/selective-transfer.patch && \
     git apply --3way /tmp/initial-password.patch && \
+    git apply --3way /tmp/ui-safety.patch && \
     git diff --check && git diff --cached --check && \
     ! git grep -n -E "relay_token|oauth relay|Automatic hosted Codex callback" -- src
 

@@ -203,16 +203,19 @@ only when the 9Router dashboard itself is running on localhost.
 
 There are two different transfer mechanisms:
 
-- **Settings → Data & Transfer** supports full backup/restore and, in builds
-  containing `0002-selective-provider-combo-transfer.patch`, selective provider
-  and combo transfer.
+- **Settings → Data & Transfer** keeps the existing full backup/restore flow
+  separate from selective provider and combo transfer. Selective transfer starts
+  with no credential accounts selected, supports filtering, previews conflicts,
+  and never deletes unrelated destination records.
 - [`PROVIDER_MIGRATION.md`](PROVIDER_MIGRATION.md) documents the encrypted,
   startup-time provider migration intended for moving credentials from a local
   SQLite database to Render.
 
-Selective transfer files can contain plaintext provider credentials. Encrypted
-startup bundles still require a separate passphrase. Treat either artifact as a
-secret.
+Selective transfer files can contain plaintext provider credentials. The UI
+requires an explicit acknowledgment before exporting or importing them;
+combo-only transfers contain metadata only and do not require a password.
+Encrypted startup bundles still require a separate passphrase. Treat either
+credential-bearing artifact as a secret.
 
 On Render Free, keep the encrypted migration bundle and its migration variables
 configured so a fresh instance can rehydrate providers. On a paid disk-backed

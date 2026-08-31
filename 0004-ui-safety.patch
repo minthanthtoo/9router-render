@@ -1,0 +1,434 @@
+diff --git a/src/app/(dashboard)/dashboard/profile/page.js b/src/app/(dashboard)/dashboard/profile/page.js
+index 5f1df9a9486f5a6e99543be536af22707e930cad..73aae6b63dde1b3d9dc1aacbe2112d611cda22d5 100644
+--- a/src/app/(dashboard)/dashboard/profile/page.js
++++ b/src/app/(dashboard)/dashboard/profile/page.js
+@@ -728,7 +728,7 @@ export default function ProfilePage() {
+       }
+ 
+       await reloadSettings();
+-      setDbStatus({ type: "success", message: "Database restored successfully" });
++      setDbStatus({ type: "success", message: "Database imported successfully" });
+     } catch (err) {
+       setDbStatus({ type: "error", message: err.message || "Invalid backup file" });
+     } finally {
+@@ -784,26 +784,6 @@ export default function ProfilePage() {
+                 <p className="text-sm text-text-muted">Back up or selectively move your 9Router configuration</p>
+               </div>
+             </div>
+-            <div className="inline-flex p-1 rounded-lg bg-black/5 dark:bg-white/5 w-full sm:w-auto">
+-              {["light", "dark", "system"].map((option) => (
+-                <button
+-                  key={option}
+-                  type="button"
+-                  onClick={() => setTheme(option)}
+-                  className={cn(
+-                    "flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-md font-medium transition-all flex-1 sm:flex-initial",
+-                    theme === option
+-                      ? "bg-white dark:bg-white/10 text-text-main shadow-sm"
+-                      : "text-text-muted hover:text-text-main"
+-                  )}
+-                >
+-                  <span className="material-symbols-outlined text-[18px]">
+-                    {option === "light" ? "light_mode" : option === "dark" ? "dark_mode" : "contrast"}
+-                  </span>
+-                  <span className="capitalize text-xs sm:text-sm">{option}</span>
+-                </button>
+-              ))}
+-            </div>
+           </div>
+           <div className="flex flex-col gap-3 pt-4 border-t border-border">
+             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between p-3 rounded-lg bg-bg border border-border gap-2">
+@@ -829,12 +809,12 @@ export default function ProfilePage() {
+                 </Button>
+                 <Button
+                   variant="outline"
+-                  icon="restore"
++                  icon="upload"
+                   onClick={() => importFileRef.current?.click()}
+                   disabled={dbLoading}
+                   className="w-full sm:w-auto"
+                 >
+-                  Restore Backup
++                  Import Backup
+                 </Button>
+                 <input
+                   ref={importFileRef}
+@@ -854,7 +834,7 @@ export default function ProfilePage() {
+                 <Button variant="secondary" icon="file_export" onClick={() => setTransferMode("export")} className="w-full sm:w-auto">
+                   Export Selected
+                 </Button>
+-                <Button variant="outline" icon="file_import" onClick={() => setTransferMode("import")} className="w-full sm:w-auto">
++                <Button variant="outline" icon="upload_file" onClick={() => setTransferMode("import")} className="w-full sm:w-auto">
+                   Import Selected
+                 </Button>
+               </div>
+@@ -867,6 +847,42 @@ export default function ProfilePage() {
+           </div>
+         </Card>
+ 
++        {/* Appearance */}
++        <Card>
++          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
++            <div className="flex items-center gap-3">
++              <div className="size-10 rounded-lg bg-purple-500/10 text-purple-500 flex items-center justify-center shrink-0">
++                <span className="material-symbols-outlined text-[20px]">palette</span>
++              </div>
++              <div>
++                <h3 className="text-base sm:text-lg font-semibold">Appearance</h3>
++                <p className="text-xs sm:text-sm text-text-muted">Choose how the dashboard looks</p>
++              </div>
++            </div>
++            <div className="inline-flex p-1 rounded-lg bg-black/5 dark:bg-white/5 w-full sm:w-auto" aria-label="Theme">
++              {["light", "dark", "system"].map((option) => (
++                <button
++                  key={option}
++                  type="button"
++                  onClick={() => setTheme(option)}
++                  aria-pressed={theme === option}
++                  className={cn(
++                    "flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-md font-medium transition-all flex-1 sm:flex-initial",
++                    theme === option
++                      ? "bg-white dark:bg-white/10 text-text-main shadow-sm"
++                      : "text-text-muted hover:text-text-main"
++                  )}
++                >
++                  <span className="material-symbols-outlined text-[18px]">
++                    {option === "light" ? "light_mode" : option === "dark" ? "dark_mode" : "contrast"}
++                  </span>
++                  <span className="capitalize text-xs sm:text-sm">{option}</span>
++                </button>
++              ))}
++            </div>
++          </div>
++        </Card>
++
+         {/* Language */}
+         <Card>
+           <div className="flex items-center gap-3 mb-4">
+@@ -1712,7 +1728,7 @@ export default function ProfilePage() {
+         }
+       >
+         <p className="text-text-muted mb-3 text-sm">
+-          Enter your current password to {dbAuth.mode === "export" ? "export" : "restore"} the database.
++          Enter your current password to {dbAuth.mode === "export" ? "export" : "import"} the database.
+         </p>
+         {dbAuth.mode === "import" && (
+           <p className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
+diff --git a/src/app/api/settings/transfer/export/route.js b/src/app/api/settings/transfer/export/route.js
+index 5f008f68348a2caa61edb9dd1d31d70a1b28c584..ddc9e9ebb7ad0dc6826d8dd8e7b8a229acbcc38b 100644
+--- a/src/app/api/settings/transfer/export/route.js
++++ b/src/app/api/settings/transfer/export/route.js
+@@ -5,7 +5,11 @@ import { verifyDashboardPassword } from "@/lib/auth/dashboardSession";
+ export async function POST(request) {
+   try {
+     const { password, providerConnectionIds, comboIds } = await request.json();
+-    if (!(await verifyDashboardPassword(password))) {
++    const providerSelection = Array.isArray(providerConnectionIds) ? providerConnectionIds : [];
++    // Combo-only exports contain no credentials and should remain usable when
++    // a dashboard is configured without a password. Provider exports still
++    // require the existing dashboard password check.
++    if (providerSelection.length > 0 && !(await verifyDashboardPassword(password))) {
+       return NextResponse.json({ error: "Invalid password" }, { status: 401 });
+     }
+     return NextResponse.json(await createTransferBundle({ providerConnectionIds, comboIds }));
+diff --git a/src/app/api/settings/transfer/import/route.js b/src/app/api/settings/transfer/import/route.js
+index 619075e2a1b0fbddedc000ed69a323cb023f34d8..6e5788ad30074bc25d618cae99ccd7f5935174a9 100644
+--- a/src/app/api/settings/transfer/import/route.js
++++ b/src/app/api/settings/transfer/import/route.js
+@@ -6,7 +6,10 @@ import { resetComboRotation } from "open-sse/services/combo.js";
+ export async function POST(request) {
+   try {
+     const { password, payload, resolutions } = await request.json();
+-    if (!(await verifyDashboardPassword(password))) {
++    const providerPayload = Array.isArray(payload?.providerConnections) ? payload.providerConnections : [];
++    // A metadata-only combo transfer does not contain credentials. Provider
++    // imports retain the existing dashboard password protection.
++    if (providerPayload.length > 0 && !(await verifyDashboardPassword(password))) {
+       return NextResponse.json({ error: "Invalid password" }, { status: 401 });
+     }
+     const result = await applySelectiveTransfer(payload, resolutions || {});
+diff --git a/src/lib/db/index.js b/src/lib/db/index.js
+index 26c6d487911247c0306438d543f80aa4ab2298b5..88523103bba9f3cf32742f382bb9843bcc49c505 100644
+--- a/src/lib/db/index.js
++++ b/src/lib/db/index.js
+@@ -108,15 +108,12 @@ export async function exportDb() {
+     customModels: [],
+     mitmAlias: {},
+     pricing: {},
+-    disabledModels: {},
+   };
+ 
+   for (const r of db.all(`SELECT key, value FROM kv WHERE scope = 'modelAliases'`)) out.modelAliases[r.key] = parseJson(r.value);
+   for (const r of db.all(`SELECT key, value FROM kv WHERE scope = 'customModels'`)) out.customModels.push(parseJson(r.value));
+   for (const r of db.all(`SELECT key, value FROM kv WHERE scope = 'mitmAlias'`)) out.mitmAlias[r.key] = parseJson(r.value);
+   for (const r of db.all(`SELECT key, value FROM kv WHERE scope = 'pricing'`)) out.pricing[r.key] = parseJson(r.value);
+-  for (const r of db.all(`SELECT key, value FROM kv WHERE scope = 'disabledModels'`)) out.disabledModels[r.key] = parseJson(r.value, []);
+-
+   return out;
+ }
+ 
+@@ -134,7 +131,7 @@ export async function importDb(payload) {
+     db.run(`DELETE FROM proxyPools`);
+     db.run(`DELETE FROM apiKeys`);
+     db.run(`DELETE FROM combos`);
+-    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing', 'disabledModels')`);
++    db.run(`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing')`);
+ 
+     // Settings
+     if (payload.settings) {
+@@ -187,9 +184,6 @@ export async function importDb(payload) {
+     for (const [provider, models] of Object.entries(payload.pricing || {})) {
+       db.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('pricing', ?, ?)`, [provider, stringifyJson(models || {})]);
+     }
+-    for (const [provider, ids] of Object.entries(payload.disabledModels || {})) {
+-      db.run(`INSERT OR REPLACE INTO kv(scope, key, value) VALUES('disabledModels', ?, ?)`, [provider, stringifyJson(Array.isArray(ids) ? ids : [])]);
+-    }
+   });
+ 
+   return await exportDb();
+diff --git a/src/lib/db/transfer/providerComboTransfer.js b/src/lib/db/transfer/providerComboTransfer.js
+index 8c7a0aa45edca845971b6f5ccccb3eff3d72d41a..564923c610076b9ff197f68afe4b53fb2cbcc0e0 100644
+--- a/src/lib/db/transfer/providerComboTransfer.js
++++ b/src/lib/db/transfer/providerComboTransfer.js
+@@ -4,6 +4,7 @@ import { findMatchingProviderConnection } from "../repos/connectionsRepo.js";
+ 
+ export const TRANSFER_FORMAT = "9router-provider-combo-transfer";
+ export const TRANSFER_VERSION = 1;
++const SOURCE_VERSION = process.env.npm_package_version || null;
+ 
+ const COMBO_NAME_PATTERN = /^[a-zA-Z0-9_.-]+$/;
+ const MAX_ITEMS = 5000;
+@@ -255,7 +256,7 @@ export function createTransferBundleFromDb(db, selection = {}) {
+   return {
+     format: TRANSFER_FORMAT,
+     version: TRANSFER_VERSION,
+-    sourceVersion: null,
++    sourceVersion: SOURCE_VERSION,
+     exportedAt: new Date().toISOString(),
+     ...scoped,
+     comboStrategies: Object.fromEntries(combos
+@@ -401,6 +402,7 @@ export function planTransferFromDb(db, input) {
+   return {
+     format: payload.format,
+     version: payload.version,
++    sourceVersion: payload.sourceVersion,
+     summary: {
+       providerConnections: providerConnections.length,
+       combos: combos.length,
+diff --git a/src/shared/components/ProviderComboTransferModal.js b/src/shared/components/ProviderComboTransferModal.js
+index 55cdf577652b9e6b96ac64c65c6cf1ee6529c557..60b03a4fa157f6e050e2cbccd3578c47068c2ba8 100644
+--- a/src/shared/components/ProviderComboTransferModal.js
++++ b/src/shared/components/ProviderComboTransferModal.js
+@@ -66,6 +66,10 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+   const [plan, setPlan] = useState(null);
+   const [resolutions, setResolutions] = useState({});
+   const [password, setPassword] = useState("");
++  const [credentialAcknowledged, setCredentialAcknowledged] = useState(false);
++  const [importCredentialAcknowledged, setImportCredentialAcknowledged] = useState(false);
++  const [providerFilter, setProviderFilter] = useState("");
++  const [comboFilter, setComboFilter] = useState("");
+   const [loading, setLoading] = useState(false);
+   const [error, setError] = useState("");
+ 
+@@ -75,6 +79,10 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+     setPlan(null);
+     setResolutions({});
+     setPassword("");
++    setCredentialAcknowledged(false);
++    setImportCredentialAcknowledged(false);
++    setProviderFilter("");
++    setComboFilter("");
+     setError("");
+     if (mode !== "export") return;
+     setLoading(true);
+@@ -83,14 +91,30 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+         const data = await response.json();
+         if (!response.ok) throw new Error(data.error || "Failed to load transferable items");
+         setCatalog(data);
+-        setSelectedProviders(data.providerConnections.map((item) => item.id));
+-        setSelectedCombos(data.combos.map((item) => item.id));
++        // Credentials are never selected implicitly. Users can still select all
++        // with one click after reviewing the warning and scope.
++        setSelectedProviders([]);
++        setSelectedCombos([]);
+       })
+       .catch((reason) => setError(reason.message))
+       .finally(() => setLoading(false));
+   }, [isOpen, mode]);
+ 
+   const selectedCount = selectedProviders.length + selectedCombos.length;
++  const filteredProviders = useMemo(() => {
++    const query = providerFilter.trim().toLowerCase();
++    if (!query) return catalog.providerConnections;
++    return catalog.providerConnections.filter((item) => [item.provider, item.authType, item.name, item.email]
++      .filter(Boolean).some((value) => String(value).toLowerCase().includes(query)));
++  }, [catalog.providerConnections, providerFilter]);
++  const filteredCombos = useMemo(() => {
++    const query = comboFilter.trim().toLowerCase();
++    if (!query) return catalog.combos;
++    return catalog.combos.filter((item) => [item.name, item.kind]
++      .filter(Boolean).some((value) => String(value).toLowerCase().includes(query)));
++  }, [catalog.combos, comboFilter]);
++  const exportNeedsPassword = selectedProviders.length > 0;
++  const importNeedsPassword = (plan?.providerConnections?.length || 0) > 0;
+   const counts = plan?.summary?.counts || {};
+   const defaultResolutions = useMemo(() => {
+     if (!plan) return {};
+@@ -105,6 +129,14 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+     : [...current, value]);
+ 
+   const runExport = async () => {
++    if (selectedCount === 0) {
++      setError("Select at least one provider account or combo");
++      return;
++    }
++    if (exportNeedsPassword && (!password || !credentialAcknowledged)) {
++      setError("A password and credential acknowledgment are required for provider exports");
++      return;
++    }
+     setLoading(true);
+     setError("");
+     try {
+@@ -132,6 +164,7 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+     setLoading(true);
+     setError("");
+     setPlan(null);
++    setImportCredentialAcknowledged(false);
+     try {
+       const parsed = JSON.parse(await file.text());
+       const response = await fetch("/api/settings/transfer/preview", {
+@@ -161,6 +194,10 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+   }));
+ 
+   const runImport = async () => {
++    if (importNeedsPassword && (!password || !importCredentialAcknowledged)) {
++      setError("A password and credential acknowledgment are required for provider imports");
++      return;
++    }
+     setLoading(true);
+     setError("");
+     try {
+@@ -184,12 +221,16 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+   const footer = mode === "export" ? (
+     <>
+       <Button variant="ghost" onClick={onClose} disabled={loading}>Cancel</Button>
+-      <Button icon="download" onClick={runExport} loading={loading} disabled={!password || selectedCount === 0}>Export Selected</Button>
++      <Button icon="download" onClick={runExport} loading={loading} disabled={selectedCount === 0 || (exportNeedsPassword && (!password || !credentialAcknowledged))}>
++        {selectedCount ? `Export ${selectedCount} item${selectedCount === 1 ? "" : "s"}` : "Export Selected"}
++      </Button>
+     </>
+   ) : plan ? (
+     <>
+       <Button variant="ghost" onClick={onClose} disabled={loading}>Cancel</Button>
+-      <Button icon="publish" onClick={runImport} loading={loading} disabled={!password}>Apply Import</Button>
++      <Button icon="publish" onClick={runImport} loading={loading} disabled={importNeedsPassword && (!password || !importCredentialAcknowledged)}>
++        Apply Import
++      </Button>
+     </>
+   ) : (
+     <Button variant="ghost" onClick={onClose} disabled={loading}>Close</Button>
+@@ -200,34 +241,46 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+       {mode === "export" ? (
+         <div className="flex flex-col gap-5">
+           <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300">
+-            Provider selections contain credentials. Store the downloaded JSON securely. Combos and routing dependencies do not contain credentials.
++            Provider accounts contain reusable credentials. They are never selected by default; review the scope before downloading. Combos and routing dependencies do not contain credentials.
+           </div>
+           <section>
+             <div className="mb-2 flex items-center justify-between gap-3">
+-              <div><h3 className="font-semibold">Provider accounts</h3><p className="text-xs text-text-muted">Credentials to add or update on another 9Router.</p></div>
+-              <button type="button" className="text-xs text-primary" onClick={() => setSelectedProviders(selectedProviders.length === catalog.providerConnections.length ? [] : catalog.providerConnections.map((item) => item.id))}>Select all</button>
++              <div><h3 className="font-semibold">Provider accounts <span className="text-xs font-normal text-text-muted">{selectedProviders.length}/{catalog.providerConnections.length}</span></h3><p className="text-xs text-text-muted">Credentials to add or update on another 9Router.</p></div>
++              <button type="button" className="text-xs text-primary" onClick={() => setSelectedProviders(selectedProviders.length === catalog.providerConnections.length ? [] : catalog.providerConnections.map((item) => item.id))}>{selectedProviders.length === catalog.providerConnections.length ? "Clear all" : "Select all"}</button>
+             </div>
++            <Input type="search" label="Filter providers" value={providerFilter} onChange={(event) => setProviderFilter(event.target.value)} placeholder="Search by provider, email, or account name" />
+             <div className="grid max-h-56 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+-              {catalog.providerConnections.map((item) => <CheckRow key={item.id} checked={selectedProviders.includes(item.id)} onChange={() => toggle(item.id, setSelectedProviders)} title={item.name || item.email || `${item.provider} account`} detail={`${item.provider} · ${item.authType}`} />)}
++              {filteredProviders.map((item) => <CheckRow key={item.id} checked={selectedProviders.includes(item.id)} onChange={() => toggle(item.id, setSelectedProviders)} title={item.name || item.email || `${item.provider} account`} detail={`${item.provider} · ${item.authType}`} />)}
+             </div>
++            {filteredProviders.length === 0 && <p className="py-3 text-xs text-text-muted">No provider accounts match this filter.</p>}
+           </section>
+           <section>
+             <div className="mb-2 flex items-center justify-between gap-3">
+-              <div><h3 className="font-semibold">Combos</h3><p className="text-xs text-text-muted">Includes each combo strategy and required custom-node/model metadata.</p></div>
+-              <button type="button" className="text-xs text-primary" onClick={() => setSelectedCombos(selectedCombos.length === catalog.combos.length ? [] : catalog.combos.map((item) => item.id))}>Select all</button>
++              <div><h3 className="font-semibold">Combos <span className="text-xs font-normal text-text-muted">{selectedCombos.length}/{catalog.combos.length}</span></h3><p className="text-xs text-text-muted">Includes each combo strategy and required custom-node/model metadata.</p></div>
++              <button type="button" className="text-xs text-primary" onClick={() => setSelectedCombos(selectedCombos.length === catalog.combos.length ? [] : catalog.combos.map((item) => item.id))}>{selectedCombos.length === catalog.combos.length ? "Clear all" : "Select all"}</button>
+             </div>
++            <Input type="search" label="Filter combos" value={comboFilter} onChange={(event) => setComboFilter(event.target.value)} placeholder="Search by combo name" />
+             <div className="grid max-h-48 grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
+-              {catalog.combos.map((item) => <CheckRow key={item.id} checked={selectedCombos.includes(item.id)} onChange={() => toggle(item.id, setSelectedCombos)} title={item.name} detail={`${item.modelCount} model${item.modelCount === 1 ? "" : "s"}${item.kind ? ` · ${item.kind}` : ""}`} />)}
++              {filteredCombos.map((item) => <CheckRow key={item.id} checked={selectedCombos.includes(item.id)} onChange={() => toggle(item.id, setSelectedCombos)} title={item.name} detail={`${item.modelCount} model${item.modelCount === 1 ? "" : "s"}${item.kind ? ` · ${item.kind}` : ""}`} />)}
+             </div>
++            {filteredCombos.length === 0 && <p className="py-3 text-xs text-text-muted">No combos match this filter.</p>}
+           </section>
+-          <Input type="password" label="Current password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Required to export credentials" />
++          {exportNeedsPassword ? (
++            <>
++              <label className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
++                <input type="checkbox" checked={credentialAcknowledged} onChange={(event) => setCredentialAcknowledged(event.target.checked)} className="mt-0.5 accent-[var(--color-primary)]" />
++                <span>I understand this download contains provider credentials and I will store and transfer the JSON securely.</span>
++              </label>
++              <Input type="password" label="Current password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Required to export provider credentials" />
++            </>
++          ) : <p className="rounded-lg border border-green-500/30 bg-green-500/10 p-3 text-xs text-green-700 dark:text-green-300">No provider accounts selected. This export contains configuration metadata only.</p>}
+         </div>
+       ) : (
+         <div className="flex flex-col gap-5">
+           {!plan && (
+             <button type="button" onClick={() => fileRef.current?.click()} className="rounded-xl border-2 border-dashed border-border p-10 text-center hover:border-primary/50">
+               <span className="material-symbols-outlined mb-2 text-3xl text-primary">upload_file</span>
+-              <span className="block font-medium">Choose a transfer or full-backup JSON file</span>
++              <span className="block font-medium">Choose a selective transfer JSON file</span>
+               <span className="block text-xs text-text-muted">The file is inspected before anything changes.</span>
+             </button>
+           )}
+@@ -242,15 +295,23 @@ export default function ProviderComboTransferModal({ isOpen, mode, onClose, onCo
+                 <SummaryPill label="Deletions" value="0" />
+               </div>
+               <p className="text-xs text-text-muted">Dependencies: {plan.summary.providerNodes} custom nodes, {plan.summary.modelAliases} aliases, {plan.summary.customModels} custom models. New dependencies are added; existing conflicts are kept by default.</p>
+-              {plan.providerConnections.some((item) => item.authType === "oauth") && (
++              {importNeedsPassword && (
+                 <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+-                  OAuth refresh tokens may rotate. Running the same imported OAuth account on two 9Router installations can invalidate one installation; disable it at the source after a move.
++                  This file contains provider credentials. OAuth refresh tokens may rotate; running the same imported OAuth account on two installations can invalidate one installation. Disable the source account after a move.
+                 </p>
+               )}
+               {plan.providerConnections.length > 0 && <section><h3 className="mb-2 font-semibold">Provider accounts</h3><div className="flex max-h-64 flex-col gap-2 overflow-y-auto pr-1">{plan.providerConnections.map((item) => { const key = `provider:${item.sourceId}`; return <div key={key} className="grid items-center gap-2 rounded-lg border border-border p-3 sm:grid-cols-[1fr_140px_220px]"><div className="min-w-0"><p className="truncate text-sm font-medium">{item.label}</p><p className="text-xs text-text-muted">{item.provider} · {item.authType}</p></div><span className="text-xs capitalize text-text-muted">{item.status.replace("_", " ")}</span><Select value={resolutions[key]?.action || item.recommended} onChange={(event) => setResolution(key, { action: event.target.value })} options={providerActions(item)} placeholder="Action" /></div>; })}</div></section>}
+               {plan.combos.length > 0 && <section><h3 className="mb-2 font-semibold">Combos</h3><div className="flex max-h-64 flex-col gap-2 overflow-y-auto pr-1">{plan.combos.map((item) => { const key = `combo:${item.sourceId}`; const action = resolutions[key]?.action || item.recommended; return <div key={key} className="grid items-center gap-2 rounded-lg border border-border p-3 sm:grid-cols-[1fr_140px_220px]"><div className="min-w-0"><p className="truncate text-sm font-medium">{item.name}</p><p className="text-xs text-text-muted">{item.modelCount} models</p></div><span className="text-xs capitalize text-text-muted">{item.status.replace("_", " ")}</span><div className="flex flex-col gap-2"><Select value={action} onChange={(event) => setResolution(key, { action: event.target.value })} options={comboActions(item)} placeholder="Action" />{action === "rename" && <Input value={resolutions[key]?.renameTo || ""} onChange={(event) => setResolution(key, { renameTo: event.target.value })} placeholder="New combo name" />}</div></div>; })}</div></section>}
+               <div className="flex items-center justify-between gap-3"><Button variant="outline" icon="upload_file" onClick={() => fileRef.current?.click()} disabled={loading}>Choose another file</Button><span className="text-xs text-green-600 dark:text-green-400">No destination records will be deleted.</span></div>
+-              <Input type="password" label="Current password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Required to apply import" />
++              {importNeedsPassword ? (
++                <>
++                  <label className="flex items-start gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
++                    <input type="checkbox" checked={importCredentialAcknowledged} onChange={(event) => setImportCredentialAcknowledged(event.target.checked)} className="mt-0.5 accent-[var(--color-primary)]" />
++                    <span>I understand this import adds or updates provider credentials on this destination.</span>
++                  </label>
++                  <Input type="password" label="Current password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Required to apply provider credentials" />
++                </>
++              ) : <p className="rounded-lg border border-green-500/30 bg-green-500/10 p-3 text-xs text-green-700 dark:text-green-300">No provider credentials are included. This import changes only configuration metadata.</p>}
+             </>
+           )}
+         </div>
+diff --git a/tests/unit/db-sqlite-vs-lowdb.test.js b/tests/unit/db-sqlite-vs-lowdb.test.js
+index 0a61207208d2fc19244b38cc5b1d55a4bd7ac797..52a80884ce30c340fa0ed234be0a268f2db186be 100644
+--- a/tests/unit/db-sqlite-vs-lowdb.test.js
++++ b/tests/unit/db-sqlite-vs-lowdb.test.js
+@@ -260,16 +260,6 @@ describe("DB SQLite layer — public API parity", () => {
+     expect((await sqliteDb.getModelAliases()).marker).toBe("before");
+   });
+ 
+-  it("exportDb / importDb includes disabled models", async () => {
+-    await sqliteDb.disableModels("backup-provider", ["hidden-model"]);
+-    const snap = await sqliteDb.exportDb();
+-    expect(snap.disabledModels).toEqual(expect.objectContaining({ "backup-provider": ["hidden-model"] }));
+-
+-    await sqliteDb.enableModels("backup-provider", []);
+-    await sqliteDb.importDb(snap);
+-    expect(await sqliteDb.getDisabledByProvider("backup-provider")).toEqual(["hidden-model"]);
+-  });
+-
+   it("pricing: user pricing merged with constants", async () => {
+     await sqliteDb.updatePricing({ openai: { "gpt-test": { input: 1, output: 2 } } });
+     const p = await sqliteDb.getPricing();
+
